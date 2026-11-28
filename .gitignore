@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# macOS / Editors
+.DS_Store
+.vscode/
+.idea/
+
+# Local runtime state (never commit)
+bridge.db
+bridge.db-wal
+bridge.db-shm
+LEDGER.md
+*.log

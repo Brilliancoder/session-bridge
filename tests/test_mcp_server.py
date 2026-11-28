@@ -1,0 +1,105 @@
+"""End-to-end tests for the MCP stdio JSON-RPC server (newline & Content-Length framing)."""
+
+from __future__ import annotations
+
+import io
+import json
+from typing import Any, Dict, List
+
+from conftest import seed_codex_session, seed_gemini_sessions
+
+from session_bridge import mcp_server
+
+
+def _run_stdio(requests: List[Dict[str, Any]], *, content_length: bool = False, home=None, data_dir=None) -> List[Dict[str, Any]]:
+    chunks: List[bytes] = []
+    for req in requests:
+        payload = json.dumps(req).encode("utf-8")
+        if content_length:
+            chunks.append(f"Content-Length: {len(payload)}\r\n\r\n".encode("ascii") + payload)
+        else:
+            chunks.append(payload + b"\n")
+
+    stdin = io.BytesIO(b"".join(chunks))
+    stdout = io.BytesIO()
+    mcp_server.run_mcp_server(stdin=stdin, stdout=stdout, home=home, data_dir=data_dir)
+    raw_out = stdout.getvalue()
+
+    responses: List[Dict[str, Any]] = []
+    if content_length:
+        buf = io.BytesIO(raw_out)
+        while True:
+            header = buf.readline()
+            if not header:
+                break
+            if header.lower().startswith(b"content-length:"):
+                length = int(header.split(b":", 1)[1].strip())
+                buf.readline()  # \r\n
+                responses.append(json.loads(buf.read(length).decode("utf-8")))
+    else:
+        for line in raw_out.decode("utf-8").splitlines():
+            if line.strip():
+                responses.append(json.loads(line))
+    return responses
+
+
+def test_mcp_initialize_list_and_tools_newline(tmp_home) -> None:
+    home = tmp_home["home"]
+    data_dir = tmp_home["data_dir"]
+    seed_codex_session(home)
+    seed_gemini_sessions(home)
+
+    resps = _run_stdio(
+        [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "ping"},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "list_codex_sessions", "arguments": {}}},
+            {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "list_gemini_sessions", "arguments": {}}},
+            {
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "bridge_send_message",
+                    "arguments": {
+                        "recipient": "codex",
+                        "sender": "claude:abc",
+                        "subject": "Hi",
+                        "body": "Test body",
+                    },
+                },
+            },
+        ],
+        home=home,
+        data_dir=data_dir,
+    )
+    assert len(resps) == 6
+    assert resps[0]["result"]["serverInfo"]["name"] == "session-bridge"
+    tool_names = {t["name"] for t in resps[2]["result"]["tools"]}
+    assert len(tool_names) == 17
+    assert {"list_codex_sessions", "read_gemini_session", "bridge_send_message"} <= tool_names
+
+    codex_out = json.loads(resps[3]["result"]["content"][0]["text"])
+    assert codex_out["total_matched"] == 1
+
+    gem_out = json.loads(resps[4]["result"]["content"][0]["text"])
+    assert gem_out["total_matched"] == 2
+
+    sent = json.loads(resps[5]["result"]["content"][0]["text"])
+    assert sent["delivery"] == "queued_for_next_turn"
+
+
+def test_mcp_content_length_framing(tmp_home) -> None:
+    resps = _run_stdio(
+        [
+            {"jsonrpc": "2.0", "id": 10, "method": "ping"},
+            {"jsonrpc": "2.0", "id": 11, "method": "unknown/method"},
+        ],
+        content_length=True,
+        home=tmp_home["home"],
+        data_dir=tmp_home["data_dir"],
+    )
+    assert resps[0]["result"] == {}
+    assert resps[1]["error"]["code"] == -32601

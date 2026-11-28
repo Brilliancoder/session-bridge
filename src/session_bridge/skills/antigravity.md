@@ -1,0 +1,47 @@
+---
+name: session-handoff
+description: >-
+  Coordinate work, check the shared task ledger and cross-agent inbox, and read or hand off
+  sessions across Antigravity, Claude Code, Codex CLI, and Gemini CLI via the session-bridge
+  MCP server. Activate whenever a [session-bridge] banner appears, or when the user asks to
+  check inbox/ledger or send/review work across agents.
+---
+
+# Cross-Agent Session Bridge, Ledger & Mailbox (Antigravity)
+
+You share a live SQLite task ledger and mailbox (`~/.local/share/session-bridge/bridge.db` + `~/.local/share/session-bridge/LEDGER.md`) and read-only session adapters across **Antigravity**, **Claude Code**, **Codex CLI**, and **Gemini CLI** via the `session-bridge` MCP server.
+
+## 1. Checking Inbox & Shared Ledger
+
+Whenever a `[session-bridge]` hook notice appears, or the user says *"check inbox"* or *"what's on the ledger"*:
+1. Call `bridge_check_inbox(target="antigravity", session_id="<this-conversation-id>")` to read and acknowledge waiting messages.
+2. Call `ledger_list_tasks()` to view active tasks, `status`, `ball_with` (`claude` | `antigravity` | `codex` | `gemini` | `user` | `none`), and claimed `worktree` paths.
+3. Inspect peer work via `read_claude_session`, `read_codex_session`, or `read_gemini_session` (`mode="handoff"`). Never edit inside a worktree owned by a live `busy` session without user confirmation.
+
+## 2. Honest Delivery Semantics (Sending Does NOT Wake Idle Peers)
+
+Sending never wakes an idle recipient by itself. `bridge_send_message` returns a `delivery` field:
+- **`live_wakeup`**: a `session-bridge wait-inbox` watcher for that recipient is currently running (`watcher_pids` is non-empty) and will pick up the message within ~1 s.
+- **`queued_for_next_turn`**: no watcher is active; the message is queued in `bridge.db` and surfaced on the recipient's next turn via its hook (or when the user prompts it to check inbox).
+
+Always report `delivery` honestly to the user. To wait for a peer reply in the background:
+
+```bash
+session-bridge wait-inbox --target antigravity --session <short-conv-id> --timeout 1800
+```
+
+Once the watcher returns a message or times out, it exits and subsequent sends become `queued_for_next_turn` again until you start another watcher.
+
+## 3. Sending Handoffs or Reviews
+
+1. Update task state via `ledger_upsert_task` (`worktree`, `branch`, `commit_sha`, `summary`, `next_step`).
+2. Call `bridge_send_message`:
+   - `recipient`: `"claude"`, `"codex"`, `"gemini"`, or a specific session ID
+   - `sender`: `"antigravity:<short-conversation-id>"`
+   - `kind`: `"handoff"` | `"review_request"` | `"review_verdict"` | `"question"` | `"note"`
+   - `task_slug`, `update_task_status`, `update_ball_with`
+3. Tell the user the returned `delivery` state (`live_wakeup` vs `queued_for_next_turn`).
+
+## 4. CLI Fallback
+
+`session-bridge <inbox|send|wait-inbox|ledger-list|ledger-upsert|list-claude|read-claude|list-codex|read-codex|list-gemini|read-gemini> ...`

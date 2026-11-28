@@ -1,0 +1,326 @@
+"""Unified CLI entrypoint (`session-bridge`) for server, installer, hooks, and adapters."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from . import __version__, hook, installer, ledger, mcp_server
+from .adapters import antigravity, claude, codex, gemini
+
+
+def _print_install_summary(res: Dict[str, Any]) -> None:
+    prefix = "[dry-run] " if res.get("dry_run") else ""
+    print(f"{prefix}session-bridge v{res['version']} installer (home={res['home']})")
+    print(f"Data dir: {res['data_dir']}")
+    if res["command"].get("warning"):
+        print(f"Warning: {res['command']['warning']}")
+    if not res["clients"]:
+        print("No supported coding CLIs detected. Pass --clients claude antigravity codex gemini to force.")
+        return
+    for item in res["clients"]:
+        hooks_str = ", ".join(item["hooks"]) if item["hooks"] else "none (unsupported by client)"
+        print(
+            f"- {item['client']}: MCP={item['mcp_config']} | hooks=[{hooks_str}] | skill={item['skill_file']}"
+        )
+
+
+def _print_doctor_summary(res: Dict[str, Any]) -> None:
+    st = res["storage"]
+    print(f"session-bridge v{res['version']} | Python {res['python']} | home={res['home']}")
+    print(
+        f"Storage: {st['data_dir']} | perms_ok={st['permissions_ok']} | "
+        f"modes={st['modes']} | active_watchers={st['active_watchers']}"
+    )
+    print("Clients:")
+    for name, info in res["clients"].items():
+        hooks = "n/a" if info["hooks"] is None else (",".join(info["hooks"]) or "missing")
+        print(
+            f"  - {name:11s} detected={str(info['detected']):5s} "
+            f"mcp={str(info['mcp']):5s} hooks={hooks:28s} skill={info['skill']}"
+        )
+
+
+def _print_uninstall_summary(res: Dict[str, Any]) -> None:
+    prefix = "[dry-run] " if res.get("dry_run") else ""
+    print(f"{prefix}session-bridge uninstall (home={res['home']})")
+    for item in res["clients"]:
+        removed = ", ".join(item["removed"]) if item["removed"] else "nothing to remove"
+        print(f"- {item['client']}: {removed}")
+    if res["data_purged"]:
+        print(f"Purged data dir: {res['data_dir']}")
+    else:
+        print(f"Preserved data dir: {res['data_dir']} (use --purge-data to delete)")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="session-bridge",
+        description="Cross-agent MCP server, SQLite ledger/mailbox, and session adapters.",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("serve", help="Run the MCP stdio server.")
+
+    p_inst = sub.add_parser("install", help="Register MCP server, hooks, and skills for detected CLIs.")
+    p_inst.add_argument("--clients", nargs="+", help="Explicit clients (claude, antigravity, codex, gemini, or all).")
+    p_inst.add_argument("--home", type=Path, default=None, help="Override home directory.")
+    p_inst.add_argument("--dry-run", action="store_true", help="Preview changes without writing files.")
+    p_inst.add_argument("--python", default=None, help="Explicit Python executable path.")
+    p_inst.add_argument("--json", action="store_true", help="Output JSON.")
+
+    p_doc = sub.add_parser("doctor", help="Check installation, permissions, and watcher health.")
+    p_doc.add_argument("--home", type=Path, default=None, help="Override home directory.")
+    p_doc.add_argument("--json", action="store_true", help="Output JSON.")
+
+    p_un = sub.add_parser("uninstall", help="Remove MCP registrations, hooks, and skills.")
+    p_un.add_argument("--clients", nargs="+", help="Explicit clients to uninstall.")
+    p_un.add_argument("--home", type=Path, default=None, help="Override home directory.")
+    p_un.add_argument("--dry-run", action="store_true", help="Preview removals without modifying files.")
+    p_un.add_argument("--purge-data", action="store_true", help="Also delete ~/.local/share/session-bridge.")
+    p_un.add_argument("--json", action="store_true", help="Output JSON.")
+
+    p_hk = sub.add_parser("hook", help="Run prompt-turn inbox hook (used by CLI configs).")
+    p_hk.add_argument("mode", choices=["claude", "antigravity", "gemini"])
+
+    # Claude Code adapters
+    p_lc = sub.add_parser("list-claude")
+    p_lc.add_argument("--query", default="")
+    p_lc.add_argument("--cwd", default="")
+    p_lc.add_argument("--all", action="store_true")
+    p_lc.add_argument("--limit", type=int, default=25)
+
+    p_rc = sub.add_parser("read-claude")
+    p_rc.add_argument("session")
+    p_rc.add_argument("--mode", default="handoff", choices=["handoff", "recent", "full", "files"])
+    p_rc.add_argument("--last", type=int, default=8)
+    p_rc.add_argument("--tools", action="store_true")
+    p_rc.add_argument("--max-chars", type=int, default=28000)
+
+    p_sc = sub.add_parser("search-claude")
+    p_sc.add_argument("query")
+    p_sc.add_argument("--scope", default="active", choices=["active", "history", "recent_transcripts"])
+    p_sc.add_argument("--limit", type=int, default=15)
+
+    # Antigravity adapters
+    p_la = sub.add_parser("list-agy")
+    p_la.add_argument("--query", default="")
+    p_la.add_argument("--workspace", default="")
+    p_la.add_argument("--limit", type=int, default=20)
+    p_la.add_argument("--subagents", action="store_true")
+
+    p_ra = sub.add_parser("read-agy")
+    p_ra.add_argument("session")
+    p_ra.add_argument("--mode", default="handoff", choices=["handoff", "recent", "full", "artifacts"])
+    p_ra.add_argument("--last", type=int, default=10)
+    p_ra.add_argument("--no-artifacts", action="store_true")
+    p_ra.add_argument("--max-chars", type=int, default=28000)
+
+    p_sa = sub.add_parser("search-agy")
+    p_sa.add_argument("query")
+    p_sa.add_argument("--limit", type=int, default=15)
+
+    # Codex CLI adapters
+    p_lx = sub.add_parser("list-codex")
+    p_lx.add_argument("--query", default="")
+    p_lx.add_argument("--cwd", default="")
+    p_lx.add_argument("--limit", type=int, default=25)
+
+    p_rx = sub.add_parser("read-codex")
+    p_rx.add_argument("session")
+    p_rx.add_argument("--mode", default="handoff", choices=["handoff", "recent", "full", "files"])
+    p_rx.add_argument("--last", type=int, default=8)
+    p_rx.add_argument("--tools", action="store_true")
+    p_rx.add_argument("--max-chars", type=int, default=28000)
+
+    p_sx = sub.add_parser("search-codex")
+    p_sx.add_argument("query")
+    p_sx.add_argument("--scope", default="transcripts", choices=["transcripts", "history"])
+    p_sx.add_argument("--limit", type=int, default=15)
+
+    # Gemini CLI adapters
+    p_lg = sub.add_parser("list-gemini")
+    p_lg.add_argument("--query", default="")
+    p_lg.add_argument("--cwd", default="")
+    p_lg.add_argument("--limit", type=int, default=25)
+
+    p_rg = sub.add_parser("read-gemini")
+    p_rg.add_argument("session")
+    p_rg.add_argument("--mode", default="handoff", choices=["handoff", "recent", "full", "files"])
+    p_rg.add_argument("--last", type=int, default=8)
+    p_rg.add_argument("--tools", action="store_true")
+    p_rg.add_argument("--max-chars", type=int, default=28000)
+
+    p_sg = sub.add_parser("search-gemini")
+    p_sg.add_argument("query")
+    p_sg.add_argument("--limit", type=int, default=15)
+
+    # Ledger & Mailbox
+    p_lu = sub.add_parser("ledger-upsert")
+    p_lu.add_argument("slug")
+    p_lu.add_argument("--title")
+    p_lu.add_argument("--status", choices=list(ledger.VALID_TASK_STATUSES))
+    p_lu.add_argument("--ball-with", choices=list(ledger.VALID_BALL_WITH))
+    p_lu.add_argument("--owner-session")
+    p_lu.add_argument("--worktree")
+    p_lu.add_argument("--branch")
+    p_lu.add_argument("--commit-sha")
+    p_lu.add_argument("--pr-url")
+    p_lu.add_argument("--summary")
+    p_lu.add_argument("--next-step")
+    p_lu.add_argument("--updated-by", default="")
+
+    p_ll = sub.add_parser("ledger-list")
+    p_ll.add_argument("--status", default="")
+    p_ll.add_argument("--ball-with", default="")
+    p_ll.add_argument("--slug", default="")
+    p_ll.add_argument("--all", action="store_true")
+
+    p_sm = sub.add_parser("send")
+    p_sm.add_argument("--to", required=True)
+    p_sm.add_argument("--from", dest="sender", required=True)
+    p_sm.add_argument("--subject", required=True)
+    p_sm.add_argument("--body", required=True)
+    p_sm.add_argument("--kind", default="note", choices=list(ledger.VALID_MESSAGE_KINDS))
+    p_sm.add_argument("--task", default="")
+    p_sm.add_argument("--set-status", choices=list(ledger.VALID_TASK_STATUSES))
+    p_sm.add_argument("--set-ball", choices=list(ledger.VALID_BALL_WITH))
+
+    p_in = sub.add_parser("inbox")
+    p_in.add_argument("--target", required=True)
+    p_in.add_argument("--session", default="")
+    p_in.add_argument("--task", default="")
+    p_in.add_argument("--all", action="store_true")
+    p_in.add_argument("--no-ack", action="store_true")
+
+    p_wi = sub.add_parser("wait-inbox")
+    p_wi.add_argument("--target", required=True)
+    p_wi.add_argument("--session", default="")
+    p_wi.add_argument("--task", default="")
+    p_wi.add_argument("--timeout", type=int, default=1800)
+    p_wi.add_argument("--ack", action="store_true")
+
+    sub.add_parser("watchers", help="List currently live wait-inbox watcher PIDs.")
+
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    raw_argv = sys.argv[1:] if argv is None else argv
+    if raw_argv and raw_argv[0] == "--cli":
+        raw_argv = raw_argv[1:]
+
+    parser = build_parser()
+    ns = parser.parse_args(raw_argv)
+
+    if ns.cmd == "serve":
+        mcp_server.run_mcp_server()
+        return 0
+    if ns.cmd == "install":
+        res = installer.install(
+            home=ns.home,
+            clients=ns.clients,
+            dry_run=ns.dry_run,
+            python_path=ns.python,
+        )
+        if ns.json:
+            print(json.dumps(res, indent=2))
+        else:
+            _print_install_summary(res)
+        return 0
+    if ns.cmd == "doctor":
+        res = installer.doctor(home=ns.home)
+        if ns.json:
+            print(json.dumps(res, indent=2))
+        else:
+            _print_doctor_summary(res)
+        return 0
+    if ns.cmd == "uninstall":
+        res = installer.uninstall(
+            home=ns.home,
+            clients=ns.clients,
+            dry_run=ns.dry_run,
+            purge_data=ns.purge_data,
+        )
+        if ns.json:
+            print(json.dumps(res, indent=2))
+        else:
+            _print_uninstall_summary(res)
+        return 0
+    if ns.cmd == "hook":
+        return hook.main([ns.mode])
+
+    if ns.cmd == "list-claude":
+        print(json.dumps(claude.list_claude_sessions(ns.query, ns.cwd, not ns.all, ns.limit), indent=2))
+    elif ns.cmd == "read-claude":
+        print(claude.read_claude_session(ns.session, ns.mode, ns.last, ns.tools, ns.max_chars))
+    elif ns.cmd == "search-claude":
+        print(json.dumps(claude.search_claude_sessions(ns.query, ns.scope, ns.limit), indent=2))
+    elif ns.cmd == "list-agy":
+        print(json.dumps(antigravity.list_antigravity_sessions(ns.query, ns.workspace, ns.limit, ns.subagents), indent=2))
+    elif ns.cmd == "read-agy":
+        print(antigravity.read_antigravity_session(ns.session, ns.mode, ns.last, not ns.no_artifacts, ns.max_chars))
+    elif ns.cmd == "search-agy":
+        print(json.dumps(antigravity.search_antigravity_sessions(ns.query, ns.limit), indent=2))
+    elif ns.cmd == "list-codex":
+        print(json.dumps(codex.list_codex_sessions(ns.query, ns.cwd, ns.limit), indent=2))
+    elif ns.cmd == "read-codex":
+        print(codex.read_codex_session(ns.session, ns.mode, ns.last, ns.tools, ns.max_chars))
+    elif ns.cmd == "search-codex":
+        print(json.dumps(codex.search_codex_sessions(ns.query, ns.scope, ns.limit), indent=2))
+    elif ns.cmd == "list-gemini":
+        print(json.dumps(gemini.list_gemini_sessions(ns.query, ns.cwd, ns.limit), indent=2))
+    elif ns.cmd == "read-gemini":
+        print(gemini.read_gemini_session(ns.session, ns.mode, ns.last, ns.tools, ns.max_chars))
+    elif ns.cmd == "search-gemini":
+        print(json.dumps(gemini.search_gemini_sessions(ns.query, ns.limit), indent=2))
+    elif ns.cmd == "ledger-upsert":
+        print(
+            json.dumps(
+                ledger.upsert_task(
+                    slug=ns.slug,
+                    title=ns.title,
+                    status=ns.status,
+                    ball_with=ns.ball_with,
+                    owner_session=ns.owner_session,
+                    worktree=ns.worktree,
+                    branch=ns.branch,
+                    commit_sha=ns.commit_sha,
+                    pr_url=ns.pr_url,
+                    summary=ns.summary,
+                    next_step=ns.next_step,
+                    updated_by=ns.updated_by,
+                ),
+                indent=2,
+            )
+        )
+    elif ns.cmd == "ledger-list":
+        print(json.dumps(ledger.list_tasks(ns.status, ns.ball_with, ns.slug, ns.all), indent=2))
+    elif ns.cmd == "send":
+        print(
+            json.dumps(
+                ledger.send_message(
+                    recipient=ns.to,
+                    sender=ns.sender,
+                    subject=ns.subject,
+                    body=ns.body,
+                    kind=ns.kind,
+                    task_slug=ns.task,
+                    update_task_status=ns.set_status,
+                    update_ball_with=ns.set_ball,
+                ),
+                indent=2,
+            )
+        )
+    elif ns.cmd == "inbox":
+        print(json.dumps(ledger.check_inbox(ns.target, ns.session, ns.task, not ns.all, not ns.no_ack), indent=2))
+    elif ns.cmd == "wait-inbox":
+        print(json.dumps(ledger.wait_for_inbox(ns.target, ns.session, ns.task, ns.timeout, ack=ns.ack), indent=2))
+    elif ns.cmd == "watchers":
+        print(json.dumps({"watchers": ledger.list_watchers()}, indent=2))
+
+    return 0
