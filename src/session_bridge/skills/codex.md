@@ -37,6 +37,8 @@ session-bridge wait-inbox --target codex --standby
 2. Send the handoff or review via `bridge_send_message(recipient=..., sender="codex:<session-id>", ...)`.
 3. Report the returned `delivery` state (`live_wakeup` vs `queued_for_next_turn`).
 
-## 4. CLI Fallback
+## 4. External A2A Agents & CLI Fallback
 
-`session-bridge <inbox|send|wait-inbox|wake|ledger-list|ledger-upsert|list-claude|read-claude|list-agy|read-agy|list-gemini|read-gemini> ...`
+You can also discover and delegate to external Agent2Agent (A2A) servers via `a2a_discover(url=...)`, `a2a_send_task(url=..., text=..., auth_env_var=...)`, and `a2a_get_task(url=..., task_id=..., auth_env_var=...)`, mirroring remote progress into `LEDGER.md`.
+
+CLI fallback: `session-bridge <inbox|send|wait-inbox|wake|a2a-card|a2a-send|a2a-get|ledger-list|ledger-upsert|list-claude|read-claude|list-agy|read-agy|list-gemini|read-gemini> ...`

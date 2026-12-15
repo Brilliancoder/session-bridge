@@ -49,6 +49,8 @@ session-bridge wait-inbox --target claude --session <your-session-id> --standby
    - `update_task_status` / `update_ball_with`: atomically update the linked ledger row
 3. Report the returned `delivery` status honestly to the user (or use `bridge_wake_peer` if immediate execution is needed).
 
-## 4. CLI Fallback
+## 4. External A2A Agents & CLI Fallback
 
-`session-bridge <inbox|send|wait-inbox|wake|ledger-list|ledger-upsert|list-agy|read-agy|list-codex|read-codex|list-gemini|read-gemini> ...`
+You can also discover and delegate to external Agent2Agent (A2A) servers via `a2a_discover(url=...)`, `a2a_send_task(url=..., text=..., auth_env_var=...)`, and `a2a_get_task(url=..., task_id=..., auth_env_var=...)`, mirroring remote progress into `LEDGER.md` without storing bearer tokens in transcripts.
+
+CLI fallback: `session-bridge <inbox|send|wait-inbox|wake|a2a-card|a2a-send|a2a-get|ledger-list|ledger-upsert|list-agy|read-agy|list-codex|read-codex|list-gemini|read-gemini> ...`

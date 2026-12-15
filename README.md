@@ -74,7 +74,7 @@ Antigravity Desktop App conversations (`~/.gemini/antigravity`) and CLI conversa
 - **In-App `agy-dispatcher`:** run `session-bridge agy-dispatcher` inside an Antigravity App shell; credentials stay strictly in process memory while `wake_request` messages spawn new visible conversations inside the Antigravity App UI via `ConversationService/CreateConversation`.
 - **Context-bridged headless wake:** `session-bridge wake --target <id> --mode spawn` (supports `--blind` for blind analysis) runs a fresh headless `agy --print` responder without `--conversation`, reads the waiting inbox message, pulls handoff context (unless `--blind`), replies to the sender, and leaves a summary note for the original thread.
 
-## MCP Tools (18 total)
+## MCP Tools (21 total)
 
 | Category | Tools |
 | :--- | :--- |
@@ -84,6 +84,7 @@ Antigravity Desktop App conversations (`~/.gemini/antigravity`) and CLI conversa
 | **Gemini CLI** | `list_gemini_sessions`, `read_gemini_session`, `search_gemini_sessions` |
 | **Task Ledger** | `ledger_upsert_task`, `ledger_list_tasks` |
 | **Mailbox & Wake** | `bridge_send_message`, `bridge_check_inbox`, `bridge_ack_messages`, `bridge_wake_peer` |
+| **Outbound A2A** | `a2a_discover`, `a2a_send_task`, `a2a_get_task` |
 
 ## CLI Quick Reference
 
@@ -105,9 +106,9 @@ session-bridge inbox --target claude
 session-bridge watchers
 ```
 
-## Experimental A2A Gateway
+## Experimental A2A Support
 
-Expose `bridge.db` as an **Agent2Agent (A2A)** endpoint (`/.well-known/agent-card.json` + JSON-RPC `message/send`, `message/stream` SSE, `tasks/get`, `tasks/cancel`, `tasks/list`) using pure Python stdlib:
+1. **Inbound A2A Gateway (`a2a-serve`)** — expose `bridge.db` as an **Agent2Agent (A2A)** endpoint (`/.well-known/agent-card.json` + JSON-RPC `message/send`, `message/stream` SSE, `tasks/get`, `tasks/cancel`, `tasks/list`) using pure Python stdlib:
 
 ```bash
 # Start local A2A gateway (add --allow-wake to permit remote wake triggers)
@@ -115,11 +116,13 @@ session-bridge a2a-serve --host 127.0.0.1 --port 8765
 
 # Inspect Agent Card and submit/poll an A2A task
 session-bridge a2a-card --url http://127.0.0.1:8765
-session-bridge a2a-send --url http://127.0.0.1:8765 --to antigravity --text "Review PR #42"
-session-bridge a2a-get --url http://127.0.0.1:8765 <task-id>
+session-bridge a2a-send --url http://127.0.0.1:8765 --to antigravity --text "Review PR #42" --mirror
+session-bridge a2a-get --url http://127.0.0.1:8765 <task-id> --mirror
 ```
 
 Binding to a non-loopback `--host` requires `--auth-token` (or `SESSION_BRIDGE_A2A_TOKEN`).
+
+2. **Outbound A2A MCP Client (`a2a_discover`, `a2a_send_task`, `a2a_get_task`)** — let any connected coding agent discover external A2A agents, delegate tasks, and mirror remote progress/artifacts straight into local `bridge.db` / `LEDGER.md` (use `auth_env_var` so bearer tokens stay out of transcripts and SQLite).
 
 ## Security & Privacy
 

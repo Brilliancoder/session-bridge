@@ -48,6 +48,8 @@ session-bridge agy-dispatcher --timeout 14400
    - `task_slug`, `update_task_status`, `update_ball_with`
 3. Tell the user the returned `delivery` state (`live_wakeup` vs `queued_for_next_turn`).
 
-## 4. CLI Fallback
+## 4. External A2A Agents & CLI Fallback
 
-`session-bridge <inbox|send|wait-inbox|agy-dispatcher|wake|ledger-list|ledger-upsert|list-claude|read-claude|list-codex|read-codex|list-gemini|read-gemini> ...`
+You can also discover and delegate to external Agent2Agent (A2A) servers via `a2a_discover(url=...)`, `a2a_send_task(url=..., text=..., auth_env_var=...)`, and `a2a_get_task(url=..., task_id=..., auth_env_var=...)`, mirroring remote progress into `LEDGER.md` without storing bearer tokens in transcripts.
+
+CLI fallback: `session-bridge <inbox|send|wait-inbox|agy-dispatcher|wake|a2a-card|a2a-send|a2a-get|ledger-list|ledger-upsert|list-claude|read-claude|list-codex|read-codex|list-gemini|read-gemini> ...`

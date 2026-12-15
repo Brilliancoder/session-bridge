@@ -6,6 +6,7 @@ import io
 import json
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any, Dict, List
@@ -230,8 +231,8 @@ def test_a2a_client_helpers(tmp_home, monkeypatch) -> None:
         def __init__(self, obj: Dict[str, Any]) -> None:
             self._bio = io.BytesIO(json.dumps(obj).encode("utf-8"))
 
-        def read(self) -> bytes:
-            return self._bio.read()
+        def read(self, n: int = -1) -> bytes:
+            return self._bio.read(n)
 
         def __enter__(self) -> "_FakeResp":
             return self
@@ -266,3 +267,124 @@ def test_a2a_client_helpers(tmp_home, monkeypatch) -> None:
 
     canceled = a2a.cancel_a2a_task("http://127.0.0.1:8765", "cli-a2a-1", auth_token="tok-123")
     assert canceled["result"]["status"]["state"] == "canceled"
+
+
+def test_a2a_url_scheme_and_env_var_security(monkeypatch) -> None:
+    with pytest.raises(ValueError, match="http:// or https://"):
+        a2a.discover_a2a_agent("file:///etc/passwd")
+
+    with pytest.raises(ValueError, match="Invalid env var name"):
+        a2a._resolve_auth_token(auth_env_var="BAD-NAME!")
+
+    monkeypatch.delenv("MISSING_A2A_TOKEN", raising=False)
+    with pytest.raises(ValueError, match="not set or empty"):
+        a2a._resolve_auth_token(auth_env_var="MISSING_A2A_TOKEN")
+
+    class _FakeResp:
+        def __init__(self, obj: Dict[str, Any]) -> None:
+            self._bio = io.BytesIO(json.dumps(obj).encode("utf-8"))
+
+        def read(self, n: int = -1) -> bytes:
+            return self._bio.read(n)
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+    class _FallbackOpener:
+        def open(self, req: urllib.request.Request, timeout: float = 10.0) -> _FakeResp:
+            path = urllib.parse.urlparse(req.full_url).path
+            if path == "/.well-known/agent-card.json":
+                raise urllib.error.HTTPError(
+                    req.full_url, 404, "Not Found", {}, io.BytesIO(b"not found")
+                )
+            assert path == "/.well-known/agent.json"
+            return _FakeResp({"name": "legacy-agent", "protocolVersion": "0.2.0", "skills": []})
+
+    monkeypatch.setattr(a2a, "_build_http_opener", lambda _url: _FallbackOpener())
+    discovered = a2a.discover_a2a_agent("https://agent.example.com")
+    assert discovered["name"] == "legacy-agent"
+
+
+def test_a2a_delegate_and_poll_mirror_to_ledger(tmp_home, monkeypatch) -> None:
+    remote_dir = tmp_home["tmp_path"] / "remote_bridge"
+    local_dir = tmp_home["data_dir"]
+    secret = "super-secret-bearer"
+    monkeypatch.setenv("TEST_A2A_SECRET", secret)
+
+    remote_svc = a2a.A2AService(
+        base_url="http://127.0.0.1:9999",
+        data_dir=remote_dir,
+        home=tmp_home["home"],
+        auth_token=secret,
+    )
+
+    class _FakeResp:
+        def __init__(self, obj: Dict[str, Any]) -> None:
+            self._bio = io.BytesIO(json.dumps(obj).encode("utf-8"))
+
+        def read(self, n: int = -1) -> bytes:
+            return self._bio.read(n)
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+    class _BridgeOpener:
+        def open(self, req: urllib.request.Request, timeout: float = 10.0) -> _FakeResp:
+            assert remote_svc.authorize(req.get_header("Authorization")) is True
+            body = json.loads((req.data or b"{}").decode("utf-8"))
+            return _FakeResp(remote_svc.handle_jsonrpc(body))
+
+    monkeypatch.setattr(a2a, "_build_http_opener", lambda _url: _BridgeOpener())
+
+    delegated = a2a.delegate_a2a_task(
+        "http://127.0.0.1:9999",
+        "Run remote regression suite",
+        task_slug="remote-reg-1",
+        target="claude",
+        sender="antigravity:local",
+        subject="Remote regression",
+        auth_env_var="TEST_A2A_SECRET",
+        mirror_to_ledger=True,
+        data_dir=local_dir,
+    )
+    assert delegated["status"] == "ok"
+    assert delegated["state"] == "working"
+    assert delegated["mirrored_task"]["status"] == "in_progress"
+
+    # Remote peer finishes and replies to a2a:remote-reg-1
+    ledger.send_message(
+        recipient="a2a:remote-reg-1",
+        sender="claude:remote",
+        kind="review_verdict",
+        task_slug="remote-reg-1",
+        subject="Remote suite green",
+        body="42/42 tests passed on remote host.",
+        update_task_status="done",
+        update_ball_with="none",
+        data_dir=remote_dir,
+        home=tmp_home["home"],
+    )
+
+    polled = a2a.poll_a2a_task(
+        "http://127.0.0.1:9999",
+        "remote-reg-1",
+        auth_env_var="TEST_A2A_SECRET",
+        mirror_to_ledger=True,
+        data_dir=local_dir,
+    )
+    assert polled["state"] == "completed"
+    assert polled["mirrored_task"]["status"] == "done"
+    assert "42/42 tests passed" in polled["artifact_texts"][0]
+
+    # Secret token must never appear in local ledger or SQLite
+    ledger_md = (local_dir / "LEDGER.md").read_text(encoding="utf-8")
+    assert secret not in ledger_md
+    assert secret.encode("utf-8") not in (local_dir / "bridge.db").read_bytes()
+    assert secret not in json.dumps(delegated)
+    assert secret not in json.dumps(polled)

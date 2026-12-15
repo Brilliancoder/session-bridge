@@ -251,11 +251,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_a2a_send.add_argument("--wake-mode", default="auto")
     p_a2a_send.add_argument("--blind", action="store_true")
     p_a2a_send.add_argument("--auth-token", default="")
+    p_a2a_send.add_argument("--auth-env", default="", help="Env var name containing bearer token.")
+    p_a2a_send.add_argument("--mirror", action="store_true", help="Mirror remote task into local bridge.db.")
 
     p_a2a_get = sub.add_parser("a2a-get", help="Fetch A2A task status and artifacts via tasks/get.")
     p_a2a_get.add_argument("task_id")
     p_a2a_get.add_argument("--url", default="http://127.0.0.1:8765")
     p_a2a_get.add_argument("--auth-token", default="")
+    p_a2a_get.add_argument("--auth-env", default="", help="Env var name containing bearer token.")
+    p_a2a_get.add_argument("--mirror", action="store_true", help="Mirror remote status into local bridge.db.")
 
     p_a2a_can = sub.add_parser("a2a-cancel", help="Cancel an A2A task via tasks/cancel.")
     p_a2a_can.add_argument("task_id")
@@ -415,23 +419,49 @@ def main(argv: Optional[List[str]] = None) -> int:
             stream_timeout=ns.stream_timeout,
         )
     elif ns.cmd == "a2a-card":
-        print(json.dumps(a2a.fetch_agent_card(ns.url), indent=2))
+        print(json.dumps(a2a.discover_a2a_agent(ns.url), indent=2))
     elif ns.cmd == "a2a-send":
-        res = a2a.send_a2a_message(
-            ns.url,
-            ns.text,
-            task_id=ns.task,
-            target=ns.to,
-            kind=ns.kind,
-            subject=ns.subject,
-            wake_peer=ns.wake,
-            wake_mode=ns.wake_mode,
-            blind=ns.blind,
-            auth_token=ns.auth_token,
-        )
+        if ns.mirror or ns.auth_env:
+            res = a2a.delegate_a2a_task(
+                ns.url,
+                ns.text,
+                task_slug=ns.task,
+                target=ns.to,
+                kind=ns.kind,
+                subject=ns.subject,
+                wake_peer=ns.wake,
+                wake_mode=ns.wake_mode,
+                blind=ns.blind,
+                auth_token=ns.auth_token,
+                auth_env_var=ns.auth_env,
+                mirror_to_ledger=ns.mirror,
+            )
+        else:
+            res = a2a.send_a2a_message(
+                ns.url,
+                ns.text,
+                task_id=ns.task,
+                target=ns.to,
+                kind=ns.kind,
+                subject=ns.subject,
+                wake_peer=ns.wake,
+                wake_mode=ns.wake_mode,
+                blind=ns.blind,
+                auth_token=ns.auth_token,
+            )
         print(json.dumps(res, indent=2))
     elif ns.cmd == "a2a-get":
-        print(json.dumps(a2a.get_a2a_task(ns.url, ns.task_id, auth_token=ns.auth_token), indent=2))
+        if ns.mirror or ns.auth_env:
+            res = a2a.poll_a2a_task(
+                ns.url,
+                ns.task_id,
+                auth_token=ns.auth_token,
+                auth_env_var=ns.auth_env,
+                mirror_to_ledger=ns.mirror,
+            )
+        else:
+            res = a2a.get_a2a_task(ns.url, ns.task_id, auth_token=ns.auth_token)
+        print(json.dumps(res, indent=2))
     elif ns.cmd == "a2a-cancel":
         print(json.dumps(a2a.cancel_a2a_task(ns.url, ns.task_id, auth_token=ns.auth_token), indent=2))
 

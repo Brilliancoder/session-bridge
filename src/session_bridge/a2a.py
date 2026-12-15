@@ -19,6 +19,7 @@ from __future__ import annotations
 import hmac
 import json
 import os
+import re
 import signal
 import sys
 import time
@@ -34,6 +35,8 @@ from . import __version__, installer, ledger, wake
 
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 MAX_BODY_BYTES = 1_048_576  # 1 MiB
+MAX_RESPONSE_BYTES = 2_097_152  # 2 MiB
+_ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 def validate_bind(host: str, auth_token: str) -> None:
@@ -639,6 +642,29 @@ def serve_a2a(
                 pass
 
 
+def _validate_a2a_url(base_url: str) -> str:
+    clean = (base_url or "").strip().rstrip("/")
+    parsed = urllib.parse.urlparse(clean)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"A2A URL must use http:// or https:// with a valid host, got {base_url!r}")
+    return clean
+
+
+def _resolve_auth_token(auth_token: str = "", auth_env_var: str = "") -> str:
+    tok = (auth_token or "").strip()
+    if tok:
+        return tok
+    env_name = (auth_env_var or "").strip()
+    if not env_name:
+        return ""
+    if not _ENV_VAR_RE.match(env_name):
+        raise ValueError(f"Invalid env var name for auth_env_var: {auth_env_var!r}")
+    val = os.environ.get(env_name, "").strip()
+    if not val:
+        raise ValueError(f"Environment variable {env_name!r} is not set or empty.")
+    return val
+
+
 def _build_http_opener(url: str) -> urllib.request.OpenerDirector:
     host = (urllib.parse.urlparse(url).hostname or "").lower()
     if host in LOOPBACK_HOSTS:
@@ -654,6 +680,7 @@ def _http_json(
     auth_token: str = "",
     timeout: float = 15.0,
 ) -> Dict[str, Any]:
+    _validate_a2a_url(url)
     headers = {"Accept": "application/json"}
     if auth_token.strip():
         headers["Authorization"] = f"Bearer {auth_token.strip()}"
@@ -666,16 +693,52 @@ def _http_json(
     opener = _build_http_opener(url)
     try:
         with opener.open(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
+            raw_bytes = resp.read(MAX_RESPONSE_BYTES + 1)
+            if len(raw_bytes) > MAX_RESPONSE_BYTES:
+                raise RuntimeError(f"A2A response exceeded {MAX_RESPONSE_BYTES} bytes limit")
+            raw = raw_bytes.decode("utf-8", errors="replace")
             return json.loads(raw) if raw.strip() else {}
     except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace")
+        err_body = exc.read(4096).decode("utf-8", errors="replace")
         raise RuntimeError(f"A2A HTTP {exc.code}: {err_body[:400]}") from exc
 
 
 def fetch_agent_card(base_url: str, timeout: float = 10.0) -> Dict[str, Any]:
-    clean = base_url.rstrip("/")
-    return _http_json(f"{clean}/.well-known/agent-card.json", method="GET", timeout=timeout)
+    clean = _validate_a2a_url(base_url)
+    try:
+        return _http_json(f"{clean}/.well-known/agent-card.json", method="GET", timeout=timeout)
+    except RuntimeError as exc:
+        if "A2A HTTP 404:" in str(exc):
+            return _http_json(f"{clean}/.well-known/agent.json", method="GET", timeout=timeout)
+        raise
+
+
+def discover_a2a_agent(base_url: str, *, timeout: float = 10.0) -> Dict[str, Any]:
+    """Fetch and summarize a remote A2A Agent Card."""
+    clean = _validate_a2a_url(base_url)
+    card = fetch_agent_card(clean, timeout=timeout)
+    caps = card.get("capabilities") or {}
+    skills = [
+        {
+            "id": s.get("id", ""),
+            "name": s.get("name", ""),
+            "description": s.get("description", ""),
+            "tags": s.get("tags") or [],
+        }
+        for s in (card.get("skills") or [])
+        if isinstance(s, dict)
+    ]
+    return {
+        "url": clean,
+        "name": card.get("name", ""),
+        "description": card.get("description", ""),
+        "protocol_version": card.get("protocolVersion", ""),
+        "version": card.get("version", ""),
+        "streaming": bool(caps.get("streaming", False)),
+        "requires_auth": bool(card.get("securitySchemes") or card.get("security")),
+        "skills": skills,
+        "card": card,
+    }
 
 
 def send_a2a_message(
@@ -687,21 +750,25 @@ def send_a2a_message(
     sender: str = "a2a-client",
     kind: str = "handoff",
     subject: str = "",
+    extra_data: Optional[Dict[str, Any]] = None,
     wake_peer: bool = False,
     wake_mode: str = "auto",
     blind: bool = False,
     auth_token: str = "",
     timeout: float = 30.0,
 ) -> Dict[str, Any]:
-    clean = base_url.rstrip("/")
-    data_payload: Dict[str, Any] = {
+    clean = _validate_a2a_url(base_url)
+    data_payload: Dict[str, Any] = {}
+    if isinstance(extra_data, dict):
+        data_payload.update(extra_data)
+    data_payload.update({
         "target": target,
         "sender": sender,
         "kind": kind,
         "wake": bool(wake_peer),
         "wake_mode": wake_mode,
         "blind": bool(blind),
-    }
+    })
     if subject.strip():
         data_payload["subject"] = subject.strip()
     if task_id.strip():
@@ -731,7 +798,7 @@ def get_a2a_task(
     auth_token: str = "",
     timeout: float = 10.0,
 ) -> Dict[str, Any]:
-    clean = base_url.rstrip("/")
+    clean = _validate_a2a_url(base_url)
     rpc = {"jsonrpc": "2.0", "id": uuid.uuid4().hex[:8], "method": "tasks/get", "params": {"id": task_id}}
     return _http_json(f"{clean}/", method="POST", payload=rpc, auth_token=auth_token, timeout=timeout)
 
@@ -743,6 +810,183 @@ def cancel_a2a_task(
     auth_token: str = "",
     timeout: float = 10.0,
 ) -> Dict[str, Any]:
-    clean = base_url.rstrip("/")
+    clean = _validate_a2a_url(base_url)
     rpc = {"jsonrpc": "2.0", "id": uuid.uuid4().hex[:8], "method": "tasks/cancel", "params": {"id": task_id}}
     return _http_json(f"{clean}/", method="POST", payload=rpc, auth_token=auth_token, timeout=timeout)
+
+
+def _a2a_state_to_bridge_status(state: str) -> str:
+    clean = (state or "").strip().lower()
+    if clean in ("completed", "canceled"):
+        return "done"
+    if clean in ("failed", "rejected", "input-required"):
+        return "blocked"
+    return "in_progress"
+
+
+def _extract_artifact_texts(task_obj: Dict[str, Any]) -> List[str]:
+    texts: List[str] = []
+    for art in task_obj.get("artifacts") or []:
+        if not isinstance(art, dict):
+            continue
+        for part in art.get("parts") or []:
+            if not isinstance(part, dict):
+                continue
+            kind = str(part.get("kind") or part.get("type") or "").lower()
+            if kind == "text" and part.get("text"):
+                texts.append(str(part["text"]))
+    return texts
+
+
+def _mirror_remote_task(
+    *,
+    clean_url: str,
+    slug: str,
+    title: str,
+    state: str,
+    remote_task_id: str,
+    artifact_texts: List[str],
+    sender: str,
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    bridge_status = _a2a_state_to_bridge_status(state)
+    ball_with = "user" if bridge_status == "blocked" else "none"
+    if artifact_texts:
+        summary = f"[A2A {state}] {artifact_texts[-1][:380]}"
+    else:
+        summary = f"Remote A2A task `{remote_task_id}` on {clean_url} (state={state})"
+    next_step = (
+        ""
+        if bridge_status == "done"
+        else f"Poll via a2a_get_task(url='{clean_url}', task_id='{remote_task_id}')"
+    )
+    return ledger.upsert_task(
+        slug=slug,
+        title=title,
+        status=bridge_status,
+        ball_with=ball_with,
+        summary=summary,
+        next_step=next_step,
+        updated_by=sender or "a2a-client",
+        data_dir=data_dir,
+    )
+
+
+def delegate_a2a_task(
+    base_url: str,
+    text: str,
+    *,
+    task_slug: str = "",
+    target: str = "antigravity",
+    sender: str = "a2a-client",
+    kind: str = "handoff",
+    subject: str = "",
+    extra_data: Optional[Dict[str, Any]] = None,
+    wake_peer: bool = False,
+    wake_mode: str = "auto",
+    blind: bool = False,
+    auth_token: str = "",
+    auth_env_var: str = "",
+    mirror_to_ledger: bool = True,
+    timeout: float = 30.0,
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Send a task to an A2A endpoint and optionally mirror status into bridge.db."""
+    clean_url = _validate_a2a_url(base_url)
+    token = _resolve_auth_token(auth_token=auth_token, auth_env_var=auth_env_var)
+    rpc_resp = send_a2a_message(
+        clean_url,
+        text,
+        task_id=task_slug,
+        target=target,
+        sender=sender,
+        kind=kind,
+        subject=subject,
+        extra_data=extra_data,
+        wake_peer=wake_peer,
+        wake_mode=wake_mode,
+        blind=blind,
+        auth_token=token,
+        timeout=timeout,
+    )
+    if "error" in rpc_resp:
+        return {"status": "rpc_error", "url": clean_url, "error": rpc_resp["error"]}
+
+    task_obj = rpc_resp.get("result") or {}
+    remote_task_id = str(task_obj.get("id") or task_slug or "")
+    state = str((task_obj.get("status") or {}).get("state") or "submitted")
+    artifact_texts = _extract_artifact_texts(task_obj)
+
+    out: Dict[str, Any] = {
+        "status": "ok",
+        "url": clean_url,
+        "remote_task_id": remote_task_id,
+        "state": state,
+        "artifacts": task_obj.get("artifacts") or [],
+        "artifact_texts": artifact_texts,
+        "task": task_obj,
+    }
+    if mirror_to_ledger and remote_task_id:
+        local_slug = task_slug.strip() or remote_task_id
+        title = subject.strip() or (text.splitlines()[0][:80] if text.strip() else f"A2A: {remote_task_id}")
+        mirrored = _mirror_remote_task(
+            clean_url=clean_url,
+            slug=local_slug,
+            title=title,
+            state=state,
+            remote_task_id=remote_task_id,
+            artifact_texts=artifact_texts,
+            sender=sender,
+            data_dir=data_dir,
+        )
+        out["mirrored_task"] = mirrored["task"]
+    return out
+
+
+def poll_a2a_task(
+    base_url: str,
+    task_id: str,
+    *,
+    task_slug: str = "",
+    sender: str = "a2a-client",
+    auth_token: str = "",
+    auth_env_var: str = "",
+    mirror_to_ledger: bool = True,
+    timeout: float = 10.0,
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Fetch remote A2A task status/artifacts and optionally update local bridge.db."""
+    clean_url = _validate_a2a_url(base_url)
+    token = _resolve_auth_token(auth_token=auth_token, auth_env_var=auth_env_var)
+    rpc_resp = get_a2a_task(clean_url, task_id, auth_token=token, timeout=timeout)
+    if "error" in rpc_resp:
+        return {"status": "rpc_error", "url": clean_url, "error": rpc_resp["error"]}
+
+    task_obj = rpc_resp.get("result") or {}
+    remote_task_id = str(task_obj.get("id") or task_id)
+    state = str((task_obj.get("status") or {}).get("state") or "unknown")
+    artifact_texts = _extract_artifact_texts(task_obj)
+
+    out: Dict[str, Any] = {
+        "status": "ok",
+        "url": clean_url,
+        "remote_task_id": remote_task_id,
+        "state": state,
+        "artifacts": task_obj.get("artifacts") or [],
+        "artifact_texts": artifact_texts,
+        "task": task_obj,
+    }
+    if mirror_to_ledger and remote_task_id:
+        local_slug = task_slug.strip() or remote_task_id
+        mirrored = _mirror_remote_task(
+            clean_url=clean_url,
+            slug=local_slug,
+            title=f"A2A: {local_slug}",
+            state=state,
+            remote_task_id=remote_task_id,
+            artifact_texts=artifact_texts,
+            sender=sender,
+            data_dir=data_dir,
+        )
+        out["mirrored_task"] = mirrored["task"]
+    return out

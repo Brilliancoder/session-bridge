@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from typing import Any, BinaryIO, Dict, Optional
 
-from . import __version__, ledger, wake
+from . import __version__, a2a, ledger, wake
 from .adapters import antigravity, claude, codex, gemini
 
 TOOLS = [
@@ -355,6 +355,67 @@ TOOLS = [
             },
         },
     },
+    {
+        "name": "a2a_discover",
+        "description": (
+            "Discover an external Agent2Agent (A2A) endpoint by fetching its /.well-known/agent-card.json "
+            "and returning its skills, streaming support, and auth requirements."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Base HTTP(S) URL of the remote A2A agent (e.g. 'http://127.0.0.1:8765')."},
+                "timeout_seconds": {"type": "number", "description": "HTTP timeout in seconds (default 10).", "default": 10},
+            },
+            "required": ["url"],
+        },
+    },
+    {
+        "name": "a2a_send_task",
+        "description": (
+            "Delegate a task to an external A2A agent via JSON-RPC message/send and mirror its status into "
+            "local bridge.db / LEDGER.md. Pass auth_env_var (env var name) for bearer auth so secrets never enter transcripts."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Base HTTP(S) URL of the remote A2A agent."},
+                "text": {"type": "string", "description": "Task prompt / instruction text."},
+                "task_slug": {"type": "string", "description": "Optional task ID / local ledger slug."},
+                "target": {"type": "string", "description": "Optional target role if remote is a session-bridge gateway.", "default": "antigravity"},
+                "sender": {"type": "string", "description": "Sender identifier.", "default": "a2a-client"},
+                "subject": {"type": "string", "description": "Optional short task title/subject."},
+                "kind": {"type": "string", "enum": list(ledger.VALID_MESSAGE_KINDS), "default": "handoff"},
+                "wake_peer": {"type": "boolean", "description": "Request wake on remote session-bridge A2A gateway.", "default": False},
+                "wake_mode": {"type": "string", "enum": list(wake.VALID_WAKE_MODES), "default": "auto"},
+                "blind": {"type": "boolean", "description": "Request blind mode when waking a remote peer.", "default": False},
+                "auth_env_var": {"type": "string", "description": "Optional environment variable name containing bearer token."},
+                "mirror_to_ledger": {"type": "boolean", "description": "Mirror remote task status into local bridge.db (default true).", "default": True},
+                "timeout_seconds": {"type": "number", "description": "HTTP timeout in seconds (default 30).", "default": 30},
+            },
+            "required": ["url", "text"],
+        },
+    },
+    {
+        "name": "a2a_get_task",
+        "description": (
+            "Poll an external A2A agent's task status and artifacts via JSON-RPC tasks/get, "
+            "updating the mirrored task in local bridge.db / LEDGER.md."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Base HTTP(S) URL of the remote A2A agent."},
+                "task_id": {"type": "string", "description": "Remote A2A task ID."},
+                "task_slug": {"type": "string", "description": "Optional local ledger slug if different from task_id."},
+                "sender": {"type": "string", "description": "Caller identifier for ledger updates.", "default": "a2a-client"},
+                "auth_env_var": {"type": "string", "description": "Optional environment variable name containing bearer token."},
+                "mirror_to_ledger": {"type": "boolean", "description": "Mirror remote status into local bridge.db (default true).", "default": True},
+                "timeout_seconds": {"type": "number", "description": "HTTP timeout in seconds (default 10).", "default": 10},
+            },
+            "required": ["url", "task_id"],
+        },
+    },
 ]
 
 
@@ -542,6 +603,42 @@ def dispatch_tool(
             dry_run=bool(args.get("dry_run", False)),
             background=bool(args.get("background", False)),
             home=home,
+            data_dir=data_dir,
+        )
+        return json.dumps(res, indent=2, ensure_ascii=False)
+    if name == "a2a_discover":
+        res = a2a.discover_a2a_agent(
+            str(args["url"]),
+            timeout=float(args.get("timeout_seconds", 10.0)),
+        )
+        return json.dumps(res, indent=2, ensure_ascii=False)
+    if name == "a2a_send_task":
+        res = a2a.delegate_a2a_task(
+            str(args["url"]),
+            str(args["text"]),
+            task_slug=str(args.get("task_slug", "")),
+            target=str(args.get("target", "antigravity")),
+            sender=str(args.get("sender", "a2a-client")),
+            kind=str(args.get("kind", "handoff")),
+            subject=str(args.get("subject", "")),
+            wake_peer=bool(args.get("wake_peer", False)),
+            wake_mode=str(args.get("wake_mode", "auto")),
+            blind=bool(args.get("blind", False)),
+            auth_env_var=str(args.get("auth_env_var", "")),
+            mirror_to_ledger=bool(args.get("mirror_to_ledger", True)),
+            timeout=float(args.get("timeout_seconds", 30.0)),
+            data_dir=data_dir,
+        )
+        return json.dumps(res, indent=2, ensure_ascii=False)
+    if name == "a2a_get_task":
+        res = a2a.poll_a2a_task(
+            str(args["url"]),
+            str(args["task_id"]),
+            task_slug=str(args.get("task_slug", "")),
+            sender=str(args.get("sender", "a2a-client")),
+            auth_env_var=str(args.get("auth_env_var", "")),
+            mirror_to_ledger=bool(args.get("mirror_to_ledger", True)),
+            timeout=float(args.get("timeout_seconds", 10.0)),
             data_dir=data_dir,
         )
         return json.dumps(res, indent=2, ensure_ascii=False)

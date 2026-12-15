@@ -78,8 +78,16 @@ def test_mcp_initialize_list_and_tools_newline(tmp_home) -> None:
     assert len(resps) == 6
     assert resps[0]["result"]["serverInfo"]["name"] == "session-bridge"
     tool_names = {t["name"] for t in resps[2]["result"]["tools"]}
-    assert len(tool_names) == 18
-    assert {"list_codex_sessions", "read_gemini_session", "bridge_send_message", "bridge_wake_peer"} <= tool_names
+    assert len(tool_names) == 21
+    assert {
+        "list_codex_sessions",
+        "read_gemini_session",
+        "bridge_send_message",
+        "bridge_wake_peer",
+        "a2a_discover",
+        "a2a_send_task",
+        "a2a_get_task",
+    } <= tool_names
 
     codex_out = json.loads(resps[3]["result"]["content"][0]["text"])
     assert codex_out["total_matched"] == 1
@@ -103,3 +111,55 @@ def test_mcp_content_length_framing(tmp_home) -> None:
     )
     assert resps[0]["result"] == {}
     assert resps[1]["error"]["code"] == -32601
+
+
+def test_mcp_outbound_a2a_tools(tmp_home, monkeypatch) -> None:
+    from session_bridge import a2a
+
+    remote_dir = tmp_home["tmp_path"] / "remote_mcp_a2a"
+    remote_svc = a2a.A2AService(
+        base_url="http://127.0.0.1:8765",
+        data_dir=remote_dir,
+        home=tmp_home["home"],
+    )
+
+    class _FakeResp:
+        def __init__(self, obj: Dict[str, Any]) -> None:
+            self._bio = io.BytesIO(json.dumps(obj).encode("utf-8"))
+
+        def read(self, n: int = -1) -> bytes:
+            return self._bio.read(n)
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+    class _Opener:
+        def open(self, req: urllib.request.Request, timeout: float = 10.0) -> _FakeResp:
+            import urllib.parse
+
+            path = urllib.parse.urlparse(req.full_url).path
+            if req.get_method() == "GET" and path == "/.well-known/agent-card.json":
+                return _FakeResp(remote_svc.agent_card())
+            body = json.loads((req.data or b"{}").decode("utf-8"))
+            return _FakeResp(remote_svc.handle_jsonrpc(body))
+
+    monkeypatch.setattr(a2a, "_build_http_opener", lambda _url: _Opener())
+
+    resps = _run_stdio(
+        [
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "a2a_discover", "arguments": {"url": "http://127.0.0.1:8765"}}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "a2a_send_task", "arguments": {"url": "http://127.0.0.1:8765", "text": "Inspect logs", "task_slug": "mcp-a2a-1"}}},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "a2a_get_task", "arguments": {"url": "http://127.0.0.1:8765", "task_id": "mcp-a2a-1"}}},
+        ],
+        home=tmp_home["home"],
+        data_dir=tmp_home["data_dir"],
+    )
+    disc = json.loads(resps[0]["result"]["content"][0]["text"])
+    sent = json.loads(resps[1]["result"]["content"][0]["text"])
+    got = json.loads(resps[2]["result"]["content"][0]["text"])
+    assert disc["name"] == "session-bridge"
+    assert sent["mirrored_task"]["slug"] == "mcp-a2a-1"
+    assert got["state"] == "working"
