@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from . import __version__, hook, installer, ledger, mcp_server
+from . import __version__, dispatcher, hook, installer, ledger, mcp_server, wake
 from .adapters import antigravity, claude, codex, gemini
 
 
@@ -202,9 +202,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_wi.add_argument("--session", default="")
     p_wi.add_argument("--task", default="")
     p_wi.add_argument("--timeout", type=int, default=1800)
+    p_wi.add_argument("--standby", action="store_true", help="Wait up to 4 hours (14400s) for standby replies.")
     p_wi.add_argument("--ack", action="store_true")
 
-    sub.add_parser("watchers", help="List currently live wait-inbox watcher PIDs.")
+    sub.add_parser("watchers", help="List currently live wait-inbox and dispatcher watcher PIDs.")
+
+    p_wk = sub.add_parser("wake", help="Wake an Antigravity peer (auto, resume CLI, spawn headless, or dispatch App).")
+    p_wk.add_argument("--target", default="antigravity")
+    p_wk.add_argument("--mode", default="auto", choices=list(wake.VALID_WAKE_MODES))
+    p_wk.add_argument("--reply-to", default="claude")
+    p_wk.add_argument("--prompt", default="")
+    p_wk.add_argument("--blind", action="store_true", help="Do not read prior conclusions from target session.")
+    p_wk.add_argument("--model", default="")
+    p_wk.add_argument("--workspace", default="")
+    p_wk.add_argument("--task", default="")
+    p_wk.add_argument("--title", default="")
+    p_wk.add_argument("--timeout", type=int, default=300)
+    p_wk.add_argument("--background", action="store_true")
+    p_wk.add_argument("--dry-run", action="store_true")
+
+    p_dp = sub.add_parser("agy-dispatcher", help="Run in-App ConversationService wake-request dispatcher.")
+    p_dp.add_argument("--model", default="flash")
+    p_dp.add_argument("--project-id", default="")
+    p_dp.add_argument("--timeout", type=int, default=14400)
+    p_dp.add_argument("--poll", type=float, default=1.0)
+    p_dp.add_argument("--max-per-hour", type=int, default=20)
+    p_dp.add_argument("--min-interval", type=float, default=5.0)
+    p_dp.add_argument("--once", action="store_true")
 
     return parser
 
@@ -319,8 +343,36 @@ def main(argv: Optional[List[str]] = None) -> int:
     elif ns.cmd == "inbox":
         print(json.dumps(ledger.check_inbox(ns.target, ns.session, ns.task, not ns.all, not ns.no_ack), indent=2))
     elif ns.cmd == "wait-inbox":
-        print(json.dumps(ledger.wait_for_inbox(ns.target, ns.session, ns.task, ns.timeout, ack=ns.ack), indent=2))
+        eff_timeout = 14400 if ns.standby and ns.timeout == 1800 else ns.timeout
+        print(json.dumps(ledger.wait_for_inbox(ns.target, ns.session, ns.task, eff_timeout, ack=ns.ack), indent=2))
     elif ns.cmd == "watchers":
         print(json.dumps({"watchers": ledger.list_watchers()}, indent=2))
+    elif ns.cmd == "wake":
+        res = wake.wake_peer(
+            target=ns.target,
+            mode=ns.mode,
+            reply_to=ns.reply_to,
+            prompt=ns.prompt,
+            blind=ns.blind,
+            model=ns.model,
+            workspace=ns.workspace,
+            task_slug=ns.task,
+            title=ns.title,
+            timeout_seconds=ns.timeout,
+            dry_run=ns.dry_run,
+            background=ns.background,
+        )
+        print(json.dumps(res, indent=2))
+    elif ns.cmd == "agy-dispatcher":
+        res = dispatcher.run_dispatcher(
+            default_model=ns.model,
+            project_id=ns.project_id,
+            timeout_seconds=ns.timeout,
+            poll_interval=ns.poll,
+            max_dispatches_per_hour=ns.max_per_hour,
+            min_interval_seconds=ns.min_interval,
+            once=ns.once,
+        )
+        print(json.dumps(res, indent=2))
 
     return 0

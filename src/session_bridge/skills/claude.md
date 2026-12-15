@@ -18,18 +18,24 @@ Whenever a `[session-bridge]` hook notice appears in context, or the user asks t
 2. Call `ledger_list_tasks()` to inspect active tasks, `status`, `ball_with` (`claude` | `antigravity` | `codex` | `gemini` | `user` | `none`), `worktree`, `branch`, and `commit_sha`.
 3. To inspect peer context, call `read_antigravity_session`, `read_codex_session`, or `read_gemini_session` with `mode="handoff"`.
 
-## 2. Honest Delivery Semantics (Sending Does NOT Wake Idle Peers)
+## 2. Honest Delivery & Waking Antigravity (`app` vs `cli`)
 
 A message sent with `bridge_send_message` is received in one of two ways:
 - **`live_wakeup`**: an active `session-bridge wait-inbox` watcher for that recipient is running right now (1 s poll) and will receive the message within ~1 s.
-- **`queued_for_next_turn`**: no watcher is active; the message is stored in `bridge.db` and surfaced by the recipient's hook (`SessionStart` / `UserPromptSubmit` / `PreInvocation` / `BeforeAgent`) when the recipient next starts or takes a turn (or when the user asks it to check inbox).
+- **`queued_for_next_turn`**: no watcher is active; the message sits in `bridge.db` until the recipient next runs a turn. `bridge_send_message` also returns `target_surface`, `dispatcher_pids`, and `wake_options`.
 
-Always read `delivery` (and `watcher_pids`) from the `bridge_send_message` response and report it accurately. Never tell the user a peer will pick up a message immediately unless `delivery == "live_wakeup"`.
+Always read `delivery` from the `bridge_send_message` response and report it accurately. Never tell the user a peer will pick up a message immediately unless `delivery == "live_wakeup"`.
 
-If you want to resume automatically when a peer replies, launch a background watcher:
+**Important Antigravity surface distinction:**
+- **Never** run `agy --conversation <id>` on an Antigravity App conversation (`surface == "app"`): App threads live in `~/.gemini/antigravity`, while `agy --conversation` only sees `~/.gemini/antigravity-cli` and fails with `"trajectory not found"`.
+- Instead, when `delivery == "queued_for_next_turn"` and you need Antigravity to act now, call `bridge_wake_peer` (or `session-bridge wake`):
+  - `mode="auto"` (default): uses `resume` if `surface == "cli"`, `dispatch` if an in-App `agy-dispatcher` is running, or `spawn` (fresh headless `agy --print` responder that checks the inbox and reads handoff context without `--conversation`).
+  - Pass `blind=true` (`--blind`) for blind analyses so the fresh responder does **not** read prior conclusions from the target session.
+
+To resume automatically when a peer replies, launch a background watcher:
 
 ```bash
-session-bridge wait-inbox --target claude --session <your-session-id> --timeout 1800
+session-bridge wait-inbox --target claude --session <your-session-id> --standby
 ```
 
 ## 3. Sending a Handoff or Review Verdict
@@ -41,8 +47,8 @@ session-bridge wait-inbox --target claude --session <your-session-id> --timeout 
    - `kind`: `"handoff"` | `"review_request"` | `"review_verdict"` | `"question"` | `"note"`
    - `task_slug`: `"<slug>"`
    - `update_task_status` / `update_ball_with`: atomically update the linked ledger row
-3. Report the returned `delivery` status honestly to the user.
+3. Report the returned `delivery` status honestly to the user (or use `bridge_wake_peer` if immediate execution is needed).
 
 ## 4. CLI Fallback
 
-`session-bridge <inbox|send|wait-inbox|ledger-list|ledger-upsert|list-agy|read-agy|list-codex|read-codex|list-gemini|read-gemini> ...`
+`session-bridge <inbox|send|wait-inbox|wake|ledger-list|ledger-upsert|list-agy|read-agy|list-codex|read-codex|list-gemini|read-gemini> ...`

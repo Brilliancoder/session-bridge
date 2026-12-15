@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from typing import Any, BinaryIO, Dict, Optional
 
-from . import __version__, ledger
+from . import __version__, ledger, wake
 from .adapters import antigravity, claude, codex, gemini
 
 TOOLS = [
@@ -275,7 +275,8 @@ TOOLS = [
             "between coding agents via the shared mailbox. Can atomically flip a linked ledger task's "
             "status and ball_with in the same call. Sending does NOT wake the recipient: the result's "
             "`delivery` field is 'live_wakeup' only when an active `wait-inbox` watcher for that recipient "
-            "is running right now; otherwise it is 'queued_for_next_turn'. Report that honestly to the user."
+            "is running right now; otherwise it is 'queued_for_next_turn' and includes `target_surface`, "
+            "`dispatcher_pids`, and valid `wake_options`. Report that honestly to the user."
         ),
         "inputSchema": {
             "type": "object",
@@ -321,6 +322,37 @@ TOOLS = [
                 "acked_by": {"type": "string", "description": "Agent/session acknowledging the messages."},
             },
             "required": ["ids"],
+        },
+    },
+    {
+        "name": "bridge_wake_peer",
+        "description": (
+            "Wake an Antigravity peer safely according to its surface: 'resume' for CLI conversations, "
+            "'dispatch' when an in-App agy-dispatcher is running (creates a visible App conversation), or "
+            "'spawn' for a fresh headless `agy --print` responder (never passes `--conversation` on App "
+            "threads, avoiding 'trajectory not found'). Supports blind=true for independent blind analysis."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "Antigravity conversation ID/prefix or 'antigravity'.", "default": "antigravity"},
+                "mode": {
+                    "type": "string",
+                    "enum": list(wake.VALID_WAKE_MODES),
+                    "description": "auto (default), resume (CLI only), spawn (headless agy --print), or dispatch (in-App ConversationService).",
+                    "default": "auto",
+                },
+                "reply_to": {"type": "string", "description": "Recipient to reply to (e.g. 'claude' or session ID).", "default": "claude"},
+                "prompt": {"type": "string", "description": "Optional explicit focus prompt."},
+                "blind": {"type": "boolean", "description": "If true, instruct responder NOT to read prior conclusions from target session.", "default": False},
+                "model": {"type": "string", "description": "Optional model override."},
+                "workspace": {"type": "string", "description": "Optional workspace path to pass via --add-dir."},
+                "task_slug": {"type": "string", "description": "Optional linked ledger task slug."},
+                "title": {"type": "string", "description": "Optional title when dispatching a new App conversation."},
+                "timeout_seconds": {"type": "integer", "description": "Execution timeout in seconds (default 300).", "default": 300},
+                "background": {"type": "boolean", "description": "Run headless spawn/resume in background and return PID immediately.", "default": False},
+                "dry_run": {"type": "boolean", "description": "Return resolved mode and command without executing.", "default": False},
+            },
         },
     },
 ]
@@ -474,6 +506,7 @@ def dispatch_tool(
             update_task_status=args.get("update_task_status"),
             update_ball_with=args.get("update_ball_with"),
             data_dir=data_dir,
+            home=home,
         )
         return json.dumps(res, indent=2, ensure_ascii=False)
     if name == "bridge_check_inbox":
@@ -491,6 +524,24 @@ def dispatch_tool(
         res = ledger.ack_messages(
             ids=list(args.get("ids") or []),
             acked_by=str(args.get("acked_by", "")),
+            data_dir=data_dir,
+        )
+        return json.dumps(res, indent=2, ensure_ascii=False)
+    if name == "bridge_wake_peer":
+        res = wake.wake_peer(
+            target=str(args.get("target", "antigravity")),
+            mode=str(args.get("mode", "auto")),
+            reply_to=str(args.get("reply_to", "claude")),
+            prompt=str(args.get("prompt", "")),
+            blind=bool(args.get("blind", False)),
+            model=str(args.get("model", "")),
+            workspace=str(args.get("workspace", "")),
+            task_slug=str(args.get("task_slug", "")),
+            title=str(args.get("title", "")),
+            timeout_seconds=int(args.get("timeout_seconds", 300)),
+            dry_run=bool(args.get("dry_run", False)),
+            background=bool(args.get("background", False)),
+            home=home,
             data_dir=data_dir,
         )
         return json.dumps(res, indent=2, ensure_ascii=False)

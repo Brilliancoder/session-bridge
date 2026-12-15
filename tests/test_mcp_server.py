@@ -78,8 +78,8 @@ def test_mcp_initialize_list_and_tools_newline(tmp_home) -> None:
     assert len(resps) == 6
     assert resps[0]["result"]["serverInfo"]["name"] == "session-bridge"
     tool_names = {t["name"] for t in resps[2]["result"]["tools"]}
-    assert len(tool_names) == 17
-    assert {"list_codex_sessions", "read_gemini_session", "bridge_send_message"} <= tool_names
+    assert len(tool_names) == 18
+    assert {"list_codex_sessions", "read_gemini_session", "bridge_send_message", "bridge_wake_peer"} <= tool_names
 
     codex_out = json.loads(resps[3]["result"]["content"][0]["text"])
     assert codex_out["total_matched"] == 1

@@ -65,6 +65,29 @@ def resolve_commands(
     }
 
 
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _safe_is_dir(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def _safe_access_state(path: Path) -> str:
+    try:
+        return "exists" if path.exists() else "missing"
+    except PermissionError:
+        return "permission_denied"
+    except OSError:
+        return "error"
+
+
 def detect_clients(home: Optional[Path] = None) -> Dict[str, bool]:
     h = _resolve_home(home)
     c_roots = paths.claude_roots(h)
@@ -75,22 +98,22 @@ def detect_clients(home: Optional[Path] = None) -> Dict[str, bool]:
 
     return {
         "claude": (
-            c_roots["base_dir"].is_dir()
-            or c_roots["mcp_config"].is_file()
+            _safe_is_dir(c_roots["base_dir"])
+            or _safe_is_file(c_roots["mcp_config"])
             or (home is None and shutil.which("claude") is not None)
         ),
         "antigravity": (
-            a_cfg["config_dir"].is_dir()
-            or any(d.is_dir() for d in a_dirs)
+            _safe_is_dir(a_cfg["config_dir"])
+            or any(_safe_is_dir(d) for d in a_dirs)
             or (home is None and shutil.which("agy") is not None)
         ),
         "codex": (
-            x_roots["base_dir"].is_dir()
+            _safe_is_dir(x_roots["base_dir"])
             or (home is None and shutil.which("codex") is not None)
         ),
         "gemini": (
-            g_roots["settings_file"].is_file()
-            or g_roots["tmp_dir"].is_dir()
+            _safe_is_file(g_roots["settings_file"])
+            or _safe_is_dir(g_roots["tmp_dir"])
             or (home is None and shutil.which("gemini") is not None)
         ),
     }
@@ -643,9 +666,14 @@ def uninstall(
 
 
 def _mode_octal(path: Path) -> str:
-    if not path.exists():
-        return "missing"
-    return oct(stat.S_IMODE(path.stat().st_mode))
+    try:
+        if not path.exists():
+            return "missing"
+        return oct(stat.S_IMODE(path.stat().st_mode))
+    except PermissionError:
+        return "permission_denied"
+    except OSError:
+        return "error"
 
 
 def doctor(home: Optional[Path] = None) -> Dict[str, Any]:
@@ -676,14 +704,16 @@ def doctor(home: Optional[Path] = None) -> Dict[str, Any]:
     x_r = paths.codex_roots(h)
     g_r = paths.gemini_roots(h)
 
-    claude_mcp = False
+    claude_mcp: Any = False
     claude_hooks: List[str] = []
-    if c_r["mcp_config"].is_file():
+    if _safe_access_state(c_r["mcp_config"]) == "permission_denied":
+        claude_mcp = "permission_denied"
+    elif _safe_is_file(c_r["mcp_config"]):
         try:
             claude_mcp = "session-bridge" in (_read_json(c_r["mcp_config"]).get("mcpServers") or {})
         except Exception:
             pass
-    if c_r["settings_file"].is_file():
+    if _safe_is_file(c_r["settings_file"]):
         try:
             hk = _read_json(c_r["settings_file"]).get("hooks") or {}
             for ev in ("SessionStart", "UserPromptSubmit"):
@@ -698,14 +728,18 @@ def doctor(home: Optional[Path] = None) -> Dict[str, Any]:
         except Exception:
             pass
 
-    agy_mcp = False
-    agy_hooks: List[str] = []
-    if a_r["mcp_config"].is_file():
+    agy_mcp: Any = False
+    agy_hooks: Any = []
+    if _safe_access_state(a_r["mcp_config"]) == "permission_denied":
+        agy_mcp = "permission_denied"
+    elif _safe_is_file(a_r["mcp_config"]):
         try:
             agy_mcp = "session-bridge" in (_read_json(a_r["mcp_config"]).get("mcpServers") or {})
         except Exception:
             pass
-    if a_r["hooks_file"].is_file():
+    if _safe_access_state(a_r["hooks_file"]) == "permission_denied":
+        agy_hooks = "permission_denied"
+    elif _safe_is_file(a_r["hooks_file"]):
         try:
             hk = _read_json(a_r["hooks_file"]).get("session-bridge-inbox") or {}
             if isinstance(hk, dict):
@@ -713,16 +747,20 @@ def doctor(home: Optional[Path] = None) -> Dict[str, Any]:
         except Exception:
             pass
 
-    codex_mcp = False
-    if x_r["config_file"].is_file():
+    codex_mcp: Any = False
+    if _safe_access_state(x_r["config_file"]) == "permission_denied":
+        codex_mcp = "permission_denied"
+    elif _safe_is_file(x_r["config_file"]):
         try:
             codex_mcp = _has_codex_mcp_toml(x_r["config_file"].read_text(encoding="utf-8"))
         except Exception:
             pass
 
-    gemini_mcp = False
+    gemini_mcp: Any = False
     gemini_hooks: List[str] = []
-    if g_r["settings_file"].is_file():
+    if _safe_access_state(g_r["settings_file"]) == "permission_denied":
+        gemini_mcp = "permission_denied"
+    elif _safe_is_file(g_r["settings_file"]):
         try:
             gs = _read_json(g_r["settings_file"])
             gemini_mcp = "session-bridge" in (gs.get("mcpServers") or {})
@@ -743,6 +781,7 @@ def doctor(home: Optional[Path] = None) -> Dict[str, Any]:
             pass
 
     watchers = ledger.list_watchers(data_dir=data_dir)
+    dispatchers = ledger.list_dispatchers(data_dir=data_dir)
     return {
         "version": __version__,
         "python": sys.version.split()[0],
@@ -758,31 +797,32 @@ def doctor(home: Optional[Path] = None) -> Dict[str, Any]:
                 "LEDGER.md": md_mode,
             },
             "active_watchers": len(watchers),
+            "active_dispatchers": len(dispatchers),
         },
         "clients": {
             "claude": {
                 "detected": detected["claude"],
                 "mcp": claude_mcp,
                 "hooks": claude_hooks,
-                "skill": c_r["skill_file"].is_file(),
+                "skill": _safe_is_file(c_r["skill_file"]),
             },
             "antigravity": {
                 "detected": detected["antigravity"],
                 "mcp": agy_mcp,
                 "hooks": agy_hooks,
-                "skill": a_r["skill_file"].is_file(),
+                "skill": _safe_is_file(a_r["skill_file"]),
             },
             "codex": {
                 "detected": detected["codex"],
                 "mcp": codex_mcp,
                 "hooks": None,
-                "skill": x_r["skill_file"].is_file(),
+                "skill": _safe_is_file(x_r["skill_file"]),
             },
             "gemini": {
                 "detected": detected["gemini"],
                 "mcp": gemini_mcp,
                 "hooks": gemini_hooks,
-                "skill": g_r["skill_file"].is_file(),
+                "skill": _safe_is_file(g_r["skill_file"]),
             },
         },
     }

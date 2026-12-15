@@ -18,16 +18,18 @@ Whenever a `[session-bridge]` hook notice appears (from `SessionStart` or `Befor
 2. Call `ledger_list_tasks()` to view active tasks, `status`, `ball_with`, and claimed `worktree` paths.
 3. Read peer sessions with `read_claude_session`, `read_antigravity_session`, or `read_codex_session` (`mode="handoff"`).
 
-## 2. Honest Delivery Semantics
+## 2. Honest Delivery & Waking Antigravity
 
 Sending does **not** wake an idle peer. `bridge_send_message` returns:
 - **`live_wakeup`**: an active `session-bridge wait-inbox` watcher is running for that recipient (`watcher_pids` populated) and will return the message within ~1 s.
 - **`queued_for_next_turn`**: no watcher is active; the message sits in `bridge.db` until the recipient next runs a turn or checks its inbox.
 
-Report `delivery` honestly to the user. To block/wait on a reply in the background:
+Report `delivery` honestly to the user. Never run `agy --conversation <id>` on Antigravity App threads (`surface == "app"`); use `bridge_wake_peer` (`mode="auto"`, `"spawn"`, or `"dispatch"`, plus `blind=true` for blind checks) instead.
+
+To block/wait on a reply in the background:
 
 ```bash
-session-bridge wait-inbox --target gemini --timeout 1800
+session-bridge wait-inbox --target gemini --standby
 ```
 
 ## 3. Handing Off or Reviewing
@@ -38,4 +40,4 @@ session-bridge wait-inbox --target gemini --timeout 1800
 
 ## 4. CLI Fallback
 
-`session-bridge <inbox|send|wait-inbox|ledger-list|ledger-upsert|list-claude|read-claude|list-agy|read-agy|list-codex|read-codex> ...`
+`session-bridge <inbox|send|wait-inbox|wake|ledger-list|ledger-upsert|list-claude|read-claude|list-agy|read-agy|list-codex|read-codex> ...`

@@ -28,7 +28,14 @@ VALID_TASK_STATUSES = (
     "done",
 )
 VALID_BALL_WITH = ("claude", "antigravity", "codex", "gemini", "user", "none")
-VALID_MESSAGE_KINDS = ("handoff", "review_request", "review_verdict", "question", "note")
+VALID_MESSAGE_KINDS = (
+    "handoff",
+    "review_request",
+    "review_verdict",
+    "question",
+    "note",
+    "wake_request",
+)
 
 DELIVERY_LIVE = "live_wakeup"
 DELIVERY_QUEUED = "queued_for_next_turn"
@@ -75,6 +82,7 @@ CREATE TABLE IF NOT EXISTS watchers (
     target TEXT NOT NULL,
     session_prefix TEXT NOT NULL DEFAULT '',
     task_slug TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'inbox',
     pid INTEGER NOT NULL,
     started_at TEXT NOT NULL,
     expires_at REAL NOT NULL
@@ -114,6 +122,10 @@ def _connect(data_dir: Optional[Path] = None) -> Tuple[sqlite3.Connection, Path,
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=3000")
     conn.executescript(SCHEMA_SQL)
+    try:
+        conn.execute("ALTER TABLE watchers ADD COLUMN kind TEXT NOT NULL DEFAULT 'inbox'")
+    except sqlite3.OperationalError:
+        pass
     paths.enforce_db_permissions(base, db_path)
     return conn, base, db_path, ledger_md_path
 
@@ -397,16 +409,27 @@ def _prune_and_fetch_watchers(conn: sqlite3.Connection, base: Path, db_path: Pat
     return [r for r in rows if r["id"] not in stale]
 
 
-def list_watchers(data_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
-    """Prune stale watchers and return currently active ``wait-inbox`` watchers."""
+def list_watchers(
+    data_dir: Optional[Path] = None,
+    kind: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Prune stale watchers and return currently active ``wait-inbox`` / ``dispatcher`` rows."""
     _, db_path, _ = _resolve_storage(data_dir)
     if not db_path.is_file():
         return []
     conn, base, db_path, _ = _connect(data_dir)
     try:
-        return _prune_and_fetch_watchers(conn, base, db_path)
+        rows = _prune_and_fetch_watchers(conn, base, db_path)
+        if kind is not None:
+            return [r for r in rows if (r.get("kind") or "inbox") == kind]
+        return rows
     finally:
         conn.close()
+
+
+def list_dispatchers(data_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
+    """Return currently active in-App ``agy-dispatcher`` watcher rows."""
+    return list_watchers(data_dir=data_dir, kind="dispatcher")
 
 
 def _live_watchers_for(
@@ -415,9 +438,12 @@ def _live_watchers_for(
     db_path: Path,
     recipient: str,
     task_slug: str = "",
+    kind: Optional[str] = "inbox",
 ) -> List[Dict[str, Any]]:
     live: List[Dict[str, Any]] = []
     for r in _prune_and_fetch_watchers(conn, base, db_path):
+        if kind is not None and (r.get("kind") or "inbox") != kind:
+            continue
         if r["task_slug"] and r["task_slug"] != task_slug:
             continue
         if _recipient_matches(recipient, r["target"], r["session_prefix"]):
@@ -431,16 +457,18 @@ def _register_watcher(
     task_slug: str,
     timeout_seconds: int,
     data_dir: Optional[Path] = None,
+    kind: str = "inbox",
 ) -> int:
     conn, base, db_path, _ = _connect(data_dir)
     try:
         cur = conn.execute(
-            "INSERT INTO watchers (target, session_prefix, task_slug, pid, started_at, expires_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO watchers (target, session_prefix, task_slug, kind, pid, started_at, expires_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
             (
                 target.strip().lower(),
                 session_id.strip().lower(),
                 task_slug.strip(),
+                kind.strip().lower() or "inbox",
                 os.getpid(),
                 _now_iso(),
                 time.time() + max(1, timeout_seconds) + 5,
@@ -450,6 +478,25 @@ def _register_watcher(
         return int(cur.lastrowid or 0)
     finally:
         conn.close()
+
+
+def _touch_watcher(
+    watcher_id: int,
+    timeout_seconds: int,
+    data_dir: Optional[Path] = None,
+) -> None:
+    try:
+        conn, base, db_path, _ = _connect(data_dir)
+        try:
+            conn.execute(
+                "UPDATE watchers SET expires_at = ? WHERE id = ?",
+                (time.time() + max(1, timeout_seconds) + 5, watcher_id),
+            )
+            _commit_and_secure(conn, base, db_path)
+        finally:
+            conn.close()
+    except Exception:
+        pass
 
 
 def _unregister_watcher(watcher_id: int, data_dir: Optional[Path] = None) -> None:
@@ -474,6 +521,7 @@ def send_message(
     update_task_status: Optional[str] = None,
     update_ball_with: Optional[str] = None,
     data_dir: Optional[Path] = None,
+    home: Optional[Path] = None,
 ) -> Dict[str, Any]:
     rec = recipient.strip().lower()
     if not rec:
@@ -512,8 +560,14 @@ def send_message(
 
         _commit_and_secure(conn, base, db_path)
         _render_ledger_md(conn, db_path, ledger_md_path)
-        watchers = _live_watchers_for(conn, base, db_path, rec, clean_slug)
+        watcher_kind = "dispatcher" if rec == "antigravity-dispatcher" else "inbox"
+        watchers = _live_watchers_for(conn, base, db_path, rec, clean_slug, kind=watcher_kind)
         watcher_pids = [int(w["pid"]) for w in watchers]
+        dispatchers = _live_watchers_for(
+            conn, base, db_path, "antigravity-dispatcher", "", kind="dispatcher"
+        )
+        dispatcher_pids = [int(w["pid"]) for w in dispatchers]
+
         res: Dict[str, Any] = {
             "message_id": msg_id,
             "recipient": rec,
@@ -526,17 +580,67 @@ def send_message(
         if watchers:
             res["delivery"] = DELIVERY_LIVE
             res["delivery_note"] = (
-                f"Active wait-inbox watcher(s) {watcher_pids} detected for this recipient; "
+                f"Active watcher(s) {watcher_pids} detected for this recipient; "
                 "message will be picked up within ~1 s."
             )
         else:
             res["delivery"] = DELIVERY_QUEUED
-            res["delivery_note"] = (
-                "No active wait-inbox watcher is running for this recipient. The message is queued "
-                "in bridge.db and will only be seen when the recipient starts or resumes its next turn "
-                "(the session-bridge hook surfaces it then). Sending does NOT wake an idle session; "
-                "ask the user to nudge the recipient if an immediate reply is needed."
-            )
+            target_surface = ""
+            resolved_id = rec
+            if rec == "antigravity":
+                target_surface = "antigravity"
+            elif len(rec) >= 6:
+                try:
+                    from .adapters import antigravity
+
+                    agy_meta = antigravity.resolve_antigravity_target(rec, home=home)
+                except Exception:
+                    agy_meta = None
+                if agy_meta:
+                    target_surface = str(agy_meta.get("surface") or "")
+                    resolved_id = str(agy_meta.get("conversation_id") or rec)
+
+            wake_options: List[str] = []
+            if target_surface == "cli":
+                wake_options.append(
+                    f"session-bridge wake --target {resolved_id} --mode resume"
+                )
+            elif target_surface in ("app", "ide", "antigravity"):
+                if dispatcher_pids:
+                    wake_options.append(
+                        f"session-bridge wake --target {resolved_id} --mode dispatch (live in-App dispatcher active)"
+                    )
+                wake_options.append(
+                    f"session-bridge wake --target {resolved_id} --mode spawn (fresh headless agy --print turn)"
+                )
+                wake_options.append(
+                    "Ask the user to type 'check inbox' in the open Antigravity App tab"
+                )
+
+            res["target_surface"] = target_surface
+            res["dispatcher_pids"] = dispatcher_pids
+            res["wake_options"] = wake_options
+
+            if target_surface in ("app", "ide"):
+                res["delivery_note"] = (
+                    f"Target conversation lives in Antigravity {target_surface.upper()} (surface={target_surface}) "
+                    "and has no active wait-inbox watcher. Sending does NOT wake an existing App tab, and "
+                    "`agy --conversation <id>` only works for CLI threads ('trajectory not found' on App threads). "
+                    "Use `bridge_wake_peer` / `session-bridge wake` (mode='dispatch' if a dispatcher is running, "
+                    "or mode='spawn' for a fresh headless turn), or ask the user to prompt the open App tab."
+                )
+            elif target_surface == "cli":
+                res["delivery_note"] = (
+                    "Target is an Antigravity CLI conversation with no active wait-inbox watcher. "
+                    "Use `bridge_wake_peer` (`mode='resume'`) or ask the user to prompt it."
+                )
+            else:
+                res["delivery_note"] = (
+                    "No active wait-inbox watcher is running for this recipient. The message is queued "
+                    "in bridge.db and will only be seen when the recipient starts or resumes its next turn "
+                    "(the session-bridge hook surfaces it then). Sending does NOT wake an idle session; "
+                    "ask the user to nudge the recipient if an immediate reply is needed."
+                )
         if updated_task:
             res["updated_task"] = updated_task
         return res

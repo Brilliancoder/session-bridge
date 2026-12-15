@@ -60,13 +60,21 @@ Sending a message **never wakes an idle peer by itself**. `bridge_send_message` 
 - `"live_wakeup"`: at least one matching `session-bridge wait-inbox` process is alive right now (`watcher_pids` populated) and will receive the message within ~1 s.
 - `"queued_for_next_turn"`: no watcher is active; the message is queued in `bridge.db` and surfaced on the recipient's next turn by its hook (or when the user asks it to check inbox).
 
-To wait for a reply in the background from any agent or terminal:
+To wait for a reply in the background from any agent or terminal (1800 s default, or `--standby` for 4 hours):
 
 ```bash
-session-bridge wait-inbox --target claude --session <session-id> --timeout 1800
+session-bridge wait-inbox --target claude --session <session-id> --standby
 ```
 
-## MCP Tools (17 total)
+### Waking Antigravity (`app` vs `cli`)
+
+Antigravity Desktop App conversations (`~/.gemini/antigravity`) and CLI conversations (`~/.gemini/antigravity-cli`) use separate stores — `agy --conversation <id>` only resumes CLI threads and fails with `trajectory not found` on App threads. `bridge_send_message` surfaces `target_surface`, `dispatcher_pids`, and valid `wake_options`, and `bridge_wake_peer` (`session-bridge wake`) handles all three paths cleanly:
+
+- **Existing-thread standby:** keep an open App or CLI conversation reachable via `session-bridge wait-inbox --target antigravity --session <id> --standby`.
+- **In-App `agy-dispatcher`:** run `session-bridge agy-dispatcher` inside an Antigravity App shell; credentials stay strictly in process memory while `wake_request` messages spawn new visible conversations inside the Antigravity App UI via `ConversationService/CreateConversation`.
+- **Context-bridged headless wake:** `session-bridge wake --target <id> --mode spawn` (supports `--blind` for blind analysis) runs a fresh headless `agy --print` responder without `--conversation`, reads the waiting inbox message, pulls handoff context (unless `--blind`), replies to the sender, and leaves a summary note for the original thread.
+
+## MCP Tools (18 total)
 
 | Category | Tools |
 | :--- | :--- |
@@ -75,7 +83,7 @@ session-bridge wait-inbox --target claude --session <session-id> --timeout 1800
 | **Codex CLI** | `list_codex_sessions`, `read_codex_session`, `search_codex_sessions` |
 | **Gemini CLI** | `list_gemini_sessions`, `read_gemini_session`, `search_gemini_sessions` |
 | **Task Ledger** | `ledger_upsert_task`, `ledger_list_tasks` |
-| **Mailbox** | `bridge_send_message`, `bridge_check_inbox`, `bridge_ack_messages` |
+| **Mailbox & Wake** | `bridge_send_message`, `bridge_check_inbox`, `bridge_ack_messages`, `bridge_wake_peer` |
 
 ## CLI Quick Reference
 
@@ -87,10 +95,12 @@ session-bridge list-agy
 session-bridge list-codex
 session-bridge list-gemini
 
-# Shared ledger & mailbox
+# Shared ledger, mailbox & wakeup
 session-bridge ledger-upsert my-task --title "Refactor auth" --status needs_review --ball-with claude
 session-bridge ledger-list
 session-bridge send --to claude --from antigravity:abc12345 --kind review_request --task my-task --subject "Ready for review" --body "See branch feat/auth"
+session-bridge wake --target antigravity --mode auto --reply-to claude
+session-bridge agy-dispatcher --timeout 14400
 session-bridge inbox --target claude
 session-bridge watchers
 ```

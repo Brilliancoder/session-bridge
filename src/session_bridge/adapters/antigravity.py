@@ -194,6 +194,31 @@ def _resolve_agy_session(
     return None, []
 
 
+def resolve_antigravity_target(
+    selector: str,
+    home: Optional[Path] = None,
+) -> Optional[Dict[str, Any]]:
+    """Resolve an Antigravity conversation ID or prefix (len >= 6) to its surface metadata."""
+    sel = selector.strip().lower()
+    if len(sel) < 6:
+        return None
+    all_sessions = list_antigravity_sessions(limit=200, include_subagents=True, home=home)["sessions"]
+    exact = [
+        s for s in all_sessions
+        if s["conversation_id"].lower() == sel or s["conversation_id"].lower().startswith(sel)
+    ]
+    if len(exact) != 1:
+        return None
+    s = exact[0]
+    return {
+        "conversation_id": s["conversation_id"],
+        "surface": s["surface"],
+        "title": s["title"],
+        "workspaces": s.get("workspaces") or [],
+        "status": s.get("status") or "",
+    }
+
+
 def _parse_agy_transcript(path: Path) -> Dict[str, Any]:
     turns: List[Dict[str, Any]] = []
     files_edited: List[str] = []

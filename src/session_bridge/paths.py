@@ -108,9 +108,12 @@ def resolve_confined_path(
 
     if not in_bounds:
         return None
-    if must_be_file and not resolved.is_file():
-        return None
-    if must_be_dir and not resolved.is_dir():
+    try:
+        if must_be_file and not resolved.is_file():
+            return None
+        if must_be_dir and not resolved.is_dir():
+            return None
+    except OSError:
         return None
     return resolved
 

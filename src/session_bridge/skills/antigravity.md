@@ -18,19 +18,25 @@ Whenever a `[session-bridge]` hook notice appears, or the user says *"check inbo
 2. Call `ledger_list_tasks()` to view active tasks, `status`, `ball_with` (`claude` | `antigravity` | `codex` | `gemini` | `user` | `none`), and claimed `worktree` paths.
 3. Inspect peer work via `read_claude_session`, `read_codex_session`, or `read_gemini_session` (`mode="handoff"`). Never edit inside a worktree owned by a live `busy` session without user confirmation.
 
-## 2. Honest Delivery Semantics (Sending Does NOT Wake Idle Peers)
+## 2. Honest Delivery & Standby Watchers
 
 Sending never wakes an idle recipient by itself. `bridge_send_message` returns a `delivery` field:
 - **`live_wakeup`**: a `session-bridge wait-inbox` watcher for that recipient is currently running (`watcher_pids` is non-empty) and will pick up the message within ~1 s.
 - **`queued_for_next_turn`**: no watcher is active; the message is queued in `bridge.db` and surfaced on the recipient's next turn via its hook (or when the user prompts it to check inbox).
 
-Always report `delivery` honestly to the user. To wait for a peer reply in the background:
+Always report `delivery` honestly to the user.
 
+### Keeping an Open App Thread Awake (`wait-inbox --standby`)
+An external CLI process cannot cold-resume an existing Antigravity App conversation (`agy --conversation` only works on `~/.gemini/antigravity-cli`). To keep **this** conversation reachable while waiting on Claude:
+- Launch a background standby watcher (`WaitMsBeforeAsync: 500`):
+  `session-bridge wait-inbox --target antigravity --session <short-conv-id> --standby`
+- When it returns a message or times out after 4 hours, relaunch it if you want this thread to remain on standby.
+
+### Optional In-App Dispatcher (`agy-dispatcher`)
+To let Claude spawn a **new visible conversation inside the Antigravity App UI** via `ConversationService/CreateConversation`, run in a background command inside an Antigravity App session (bypassing terminal sandbox if localhost HTTP is blocked):
 ```bash
-session-bridge wait-inbox --target antigravity --session <short-conv-id> --timeout 1800
+session-bridge agy-dispatcher --timeout 14400
 ```
-
-Once the watcher returns a message or times out, it exits and subsequent sends become `queued_for_next_turn` again until you start another watcher.
 
 ## 3. Sending Handoffs or Reviews
 
@@ -44,4 +50,4 @@ Once the watcher returns a message or times out, it exits and subsequent sends b
 
 ## 4. CLI Fallback
 
-`session-bridge <inbox|send|wait-inbox|ledger-list|ledger-upsert|list-claude|read-claude|list-codex|read-codex|list-gemini|read-gemini> ...`
+`session-bridge <inbox|send|wait-inbox|agy-dispatcher|wake|ledger-list|ledger-upsert|list-claude|read-claude|list-codex|read-codex|list-gemini|read-gemini> ...`
