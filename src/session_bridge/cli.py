@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from . import __version__, dispatcher, hook, installer, ledger, mcp_server, wake
+from . import __version__, a2a, dispatcher, hook, installer, ledger, mcp_server, wake
 from .adapters import antigravity, claude, codex, gemini
 
 
@@ -230,6 +230,38 @@ def build_parser() -> argparse.ArgumentParser:
     p_dp.add_argument("--min-interval", type=float, default=5.0)
     p_dp.add_argument("--once", action="store_true")
 
+    p_a2a_s = sub.add_parser("a2a-serve", help="Run experimental A2A HTTP/JSON-RPC + SSE gateway.")
+    p_a2a_s.add_argument("--host", default="127.0.0.1")
+    p_a2a_s.add_argument("--port", type=int, default=8765)
+    p_a2a_s.add_argument("--auth-token", default="", help="Bearer token (or set SESSION_BRIDGE_A2A_TOKEN).")
+    p_a2a_s.add_argument("--stream-timeout", type=float, default=300.0)
+    p_a2a_s.add_argument("--allow-wake", action="store_true", help="Allow A2A clients to trigger wake_peer.")
+
+    p_a2a_c = sub.add_parser("a2a-card", help="Fetch /.well-known/agent-card.json from an A2A endpoint.")
+    p_a2a_c.add_argument("--url", default="http://127.0.0.1:8765")
+
+    p_a2a_send = sub.add_parser("a2a-send", help="Send an A2A message/send request.")
+    p_a2a_send.add_argument("--url", default="http://127.0.0.1:8765")
+    p_a2a_send.add_argument("--to", default="antigravity")
+    p_a2a_send.add_argument("--text", required=True)
+    p_a2a_send.add_argument("--task", default="")
+    p_a2a_send.add_argument("--subject", default="")
+    p_a2a_send.add_argument("--kind", default="handoff")
+    p_a2a_send.add_argument("--wake", action="store_true")
+    p_a2a_send.add_argument("--wake-mode", default="auto")
+    p_a2a_send.add_argument("--blind", action="store_true")
+    p_a2a_send.add_argument("--auth-token", default="")
+
+    p_a2a_get = sub.add_parser("a2a-get", help="Fetch A2A task status and artifacts via tasks/get.")
+    p_a2a_get.add_argument("task_id")
+    p_a2a_get.add_argument("--url", default="http://127.0.0.1:8765")
+    p_a2a_get.add_argument("--auth-token", default="")
+
+    p_a2a_can = sub.add_parser("a2a-cancel", help="Cancel an A2A task via tasks/cancel.")
+    p_a2a_can.add_argument("task_id")
+    p_a2a_can.add_argument("--url", default="http://127.0.0.1:8765")
+    p_a2a_can.add_argument("--auth-token", default="")
+
     return parser
 
 
@@ -374,5 +406,33 @@ def main(argv: Optional[List[str]] = None) -> int:
             once=ns.once,
         )
         print(json.dumps(res, indent=2))
+    elif ns.cmd == "a2a-serve":
+        a2a.serve_a2a(
+            host=ns.host,
+            port=ns.port,
+            auth_token=ns.auth_token,
+            allow_wake=ns.allow_wake,
+            stream_timeout=ns.stream_timeout,
+        )
+    elif ns.cmd == "a2a-card":
+        print(json.dumps(a2a.fetch_agent_card(ns.url), indent=2))
+    elif ns.cmd == "a2a-send":
+        res = a2a.send_a2a_message(
+            ns.url,
+            ns.text,
+            task_id=ns.task,
+            target=ns.to,
+            kind=ns.kind,
+            subject=ns.subject,
+            wake_peer=ns.wake,
+            wake_mode=ns.wake_mode,
+            blind=ns.blind,
+            auth_token=ns.auth_token,
+        )
+        print(json.dumps(res, indent=2))
+    elif ns.cmd == "a2a-get":
+        print(json.dumps(a2a.get_a2a_task(ns.url, ns.task_id, auth_token=ns.auth_token), indent=2))
+    elif ns.cmd == "a2a-cancel":
+        print(json.dumps(a2a.cancel_a2a_task(ns.url, ns.task_id, auth_token=ns.auth_token), indent=2))
 
     return 0

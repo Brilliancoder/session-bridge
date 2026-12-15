@@ -1,0 +1,268 @@
+"""Tests for the experimental A2A HTTP/JSON-RPC + SSE gateway and client."""
+
+from __future__ import annotations
+
+import io
+import json
+import threading
+import time
+import urllib.parse
+import urllib.request
+from typing import Any, Dict, List
+
+import pytest
+
+from session_bridge import a2a, ledger, wake
+
+
+def test_agent_card_and_auth_guards(tmp_home) -> None:
+    with pytest.raises(ValueError, match="non-loopback"):
+        a2a.validate_bind("0.0.0.0", "")
+    a2a.validate_bind("0.0.0.0", "secret-token")
+    a2a.validate_bind("127.0.0.1", "")
+
+    svc = a2a.A2AService(
+        base_url="http://127.0.0.1:8765",
+        data_dir=tmp_home["data_dir"],
+        home=tmp_home["home"],
+        auth_token="secret-token",
+        allow_wake=False,
+    )
+    assert svc.authorize(None) is False
+    assert svc.authorize("Basic abc") is False
+    assert svc.authorize("Bearer wrong") is False
+    assert svc.authorize("Bearer secret-token") is True
+
+    card = svc.agent_card()
+    assert card["name"] == "session-bridge"
+    assert card["capabilities"]["streaming"] is True
+    assert "bearerAuth" in card["securitySchemes"]
+    assert card["extensions"]["sessionBridge"]["allowWake"] is False
+
+
+def test_a2a_send_get_reply_and_cancel(tmp_home) -> None:
+    svc = a2a.A2AService(
+        base_url="http://127.0.0.1:8765",
+        data_dir=tmp_home["data_dir"],
+        home=tmp_home["home"],
+    )
+
+    send_resp = svc.handle_jsonrpc({
+        "jsonrpc": "2.0",
+        "id": "req-1",
+        "method": "message/send",
+        "params": {
+            "taskId": "a2a-demo-1",
+            "message": {
+                "role": "user",
+                "parts": [
+                    {"kind": "text", "text": "Please review module X."},
+                    {"kind": "data", "data": {"target": "claude", "subject": "Review module X"}},
+                ],
+            },
+        },
+    })
+    task = send_resp["result"]
+    assert task["id"] == "a2a-demo-1"
+    assert task["status"]["state"] == "working"
+    assert task["artifacts"] == []
+
+    # Peer replies to a2a:<task_id> in mailbox
+    ledger.send_message(
+        recipient="a2a:a2a-demo-1",
+        sender="claude:sess1",
+        kind="review_verdict",
+        task_slug="a2a-demo-1",
+        subject="Approved with 0 issues",
+        body="All tests pass.",
+        update_task_status="approved",
+        update_ball_with="none",
+        data_dir=tmp_home["data_dir"],
+        home=tmp_home["home"],
+    )
+
+    get_resp = svc.handle_jsonrpc({
+        "jsonrpc": "2.0",
+        "id": "req-2",
+        "method": "tasks/get",
+        "params": {"id": "a2a-demo-1"},
+    })
+    completed_task = get_resp["result"]
+    assert completed_task["status"]["state"] == "completed"
+    assert len(completed_task["artifacts"]) == 1
+    assert "Approved with 0 issues" in completed_task["artifacts"][0]["parts"][0]["text"]
+
+    cancel_resp = svc.handle_jsonrpc({
+        "jsonrpc": "2.0",
+        "id": "req-3",
+        "method": "tasks/cancel",
+        "params": {"id": "a2a-demo-1"},
+    })
+    assert cancel_resp["result"]["status"]["state"] == "canceled"
+
+    list_resp = svc.handle_jsonrpc({
+        "jsonrpc": "2.0",
+        "id": "req-4",
+        "method": "tasks/list",
+        "params": {"includeDone": True},
+    })
+    assert len(list_resp["result"]["tasks"]) == 1
+
+
+def test_a2a_wake_opt_in_guard(tmp_home, monkeypatch) -> None:
+    calls: List[Dict[str, Any]] = []
+
+    def _fake_wake(**kwargs: Any) -> Dict[str, Any]:
+        calls.append(kwargs)
+        return {"status": "spawned_background", "pid": 4242}
+
+    monkeypatch.setattr(wake, "wake_peer", _fake_wake)
+
+    svc_no_wake = a2a.A2AService(
+        base_url="http://127.0.0.1:8765",
+        data_dir=tmp_home["data_dir"],
+        home=tmp_home["home"],
+        allow_wake=False,
+    )
+    res_blocked = svc_no_wake.handle_jsonrpc({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "message/send",
+        "params": {
+            "taskId": "wake-blocked",
+            "message": {
+                "role": "user",
+                "parts": [
+                    {"kind": "text", "text": "Run check"},
+                    {"kind": "data", "data": {"wake": True, "target": "antigravity"}},
+                ],
+            },
+        },
+    })
+    assert calls == []
+    assert "allow-wake" in res_blocked["result"]["metadata"]["wake_skipped_reason"]
+
+    svc_wake = a2a.A2AService(
+        base_url="http://127.0.0.1:8765",
+        data_dir=tmp_home["data_dir"],
+        home=tmp_home["home"],
+        allow_wake=True,
+    )
+    res_ok = svc_wake.handle_jsonrpc({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "message/send",
+        "params": {
+            "taskId": "wake-ok",
+            "message": {
+                "role": "user",
+                "parts": [
+                    {"kind": "text", "text": "Run blind check"},
+                    {"kind": "data", "data": {"wake": True, "blind": True, "target": "antigravity"}},
+                ],
+            },
+        },
+    })
+    assert len(calls) == 1
+    assert calls[0]["reply_to"] == "a2a:wake-ok"
+    assert calls[0]["blind"] is True
+    assert calls[0]["background"] is True
+    assert res_ok["result"]["metadata"]["wake"]["pid"] == 4242
+
+
+def test_a2a_sse_message_stream(tmp_home) -> None:
+    svc = a2a.A2AService(
+        base_url="http://127.0.0.1:8765",
+        data_dir=tmp_home["data_dir"],
+        home=tmp_home["home"],
+        stream_timeout=5.0,
+        poll_interval=0.05,
+    )
+
+    def _reply_soon() -> None:
+        time.sleep(0.15)
+        ledger.send_message(
+            recipient="a2a:stream-1",
+            sender="antigravity:wake",
+            kind="note",
+            task_slug="stream-1",
+            subject="Stream reply ready",
+            body="Result payload",
+            update_task_status="done",
+            update_ball_with="none",
+            data_dir=tmp_home["data_dir"],
+            home=tmp_home["home"],
+        )
+
+    t = threading.Thread(target=_reply_soon, daemon=True)
+    t.start()
+
+    events = list(
+        svc.iter_stream_events({
+            "jsonrpc": "2.0",
+            "id": "s1",
+            "method": "message/stream",
+            "params": {
+                "taskId": "stream-1",
+                "message": {"role": "user", "parts": [{"kind": "text", "text": "Stream test"}]},
+            },
+        })
+    )
+    t.join(timeout=2.0)
+
+    kinds = [ev["result"]["kind"] for ev in events]
+    assert kinds == ["status-update", "artifact-update", "status-update"]
+    assert events[0]["result"]["final"] is False
+    assert "Stream reply ready" in events[1]["result"]["artifact"]["name"]
+    assert events[2]["result"]["final"] is True
+    assert events[2]["result"]["status"]["state"] == "completed"
+
+
+def test_a2a_client_helpers(tmp_home, monkeypatch) -> None:
+    svc = a2a.A2AService(
+        base_url="http://127.0.0.1:8765",
+        data_dir=tmp_home["data_dir"],
+        home=tmp_home["home"],
+        auth_token="tok-123",
+    )
+
+    class _FakeResp:
+        def __init__(self, obj: Dict[str, Any]) -> None:
+            self._bio = io.BytesIO(json.dumps(obj).encode("utf-8"))
+
+        def read(self) -> bytes:
+            return self._bio.read()
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+    class _FakeOpener:
+        def open(self, req: urllib.request.Request, timeout: float = 10.0) -> _FakeResp:
+            path = urllib.parse.urlparse(req.full_url).path
+            if req.get_method() == "GET" and path == "/.well-known/agent-card.json":
+                return _FakeResp(svc.agent_card())
+            assert svc.authorize(req.get_header("Authorization")) is True
+            body = json.loads((req.data or b"{}").decode("utf-8"))
+            return _FakeResp(svc.handle_jsonrpc(body))
+
+    monkeypatch.setattr(a2a, "_build_http_opener", lambda _url: _FakeOpener())
+
+    card = a2a.fetch_agent_card("http://127.0.0.1:8765")
+    assert card["name"] == "session-bridge"
+
+    sent = a2a.send_a2a_message(
+        "http://127.0.0.1:8765",
+        "Check build",
+        task_id="cli-a2a-1",
+        auth_token="tok-123",
+    )
+    assert sent["result"]["id"] == "cli-a2a-1"
+
+    got = a2a.get_a2a_task("http://127.0.0.1:8765", "cli-a2a-1", auth_token="tok-123")
+    assert got["result"]["status"]["state"] == "working"
+
+    canceled = a2a.cancel_a2a_task("http://127.0.0.1:8765", "cli-a2a-1", auth_token="tok-123")
+    assert canceled["result"]["status"]["state"] == "canceled"

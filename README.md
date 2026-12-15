@@ -105,6 +105,22 @@ session-bridge inbox --target claude
 session-bridge watchers
 ```
 
+## Experimental A2A Gateway
+
+Expose `bridge.db` as an **Agent2Agent (A2A)** endpoint (`/.well-known/agent-card.json` + JSON-RPC `message/send`, `message/stream` SSE, `tasks/get`, `tasks/cancel`, `tasks/list`) using pure Python stdlib:
+
+```bash
+# Start local A2A gateway (add --allow-wake to permit remote wake triggers)
+session-bridge a2a-serve --host 127.0.0.1 --port 8765
+
+# Inspect Agent Card and submit/poll an A2A task
+session-bridge a2a-card --url http://127.0.0.1:8765
+session-bridge a2a-send --url http://127.0.0.1:8765 --to antigravity --text "Review PR #42"
+session-bridge a2a-get --url http://127.0.0.1:8765 <task-id>
+```
+
+Binding to a non-loopback `--host` requires `--auth-token` (or `SESSION_BRIDGE_A2A_TOKEN`).
+
 ## Security & Privacy
 
 - **Zero runtime dependencies**: pure Python 3.9+ standard library (`sqlite3`, `json`, `pathlib`, `argparse`, `os`, `signal`).
