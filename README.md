@@ -23,12 +23,12 @@ Switching between coding agents shouldn't mean copy-pasting transcripts or guess
 
 ## Installation
 
-Install persistently with `uv` or `pipx` (recommended so hooks invoke a local binary without cache cold-starts):
+Install persistently from GitHub with `uv` or `pipx` (recommended so hooks invoke a local binary without cache cold-starts; PyPI packaging is planned):
 
 ```bash
-uv tool install session-bridge
+uv tool install git+https://github.com/jordanrburger/session-bridge
 # or
-pipx install session-bridge
+pipx install git+https://github.com/jordanrburger/session-bridge
 ```
 
 Or try directly from a local checkout:
@@ -139,6 +139,10 @@ pip install -e ".[dev]"
 pytest -v
 python scripts/privacy_scan.py --git-history
 ```
+
+## Contributing
+
+Contributions are welcome! Check the open [`good first issue`](https://github.com/jordanrburger/session-bridge/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) list and read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR.
 
 ## License
 
