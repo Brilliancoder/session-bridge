@@ -54,7 +54,16 @@ def run_hook(
                 or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
                 or ""
             )
-            notice = ledger.hook_peek_unnotified("antigravity", conv_id, data_dir=data_dir)
+            workspace = str(
+                payload.get("workspace")
+                or payload.get("workspacePath")
+                or payload.get("cwd")
+                or os.environ.get("ANTIGRAVITY_WORKSPACE")
+                or ""
+            )
+            notice = ledger.hook_peek_unnotified(
+                "antigravity", conv_id, workspace=workspace, data_dir=data_dir
+            )
             if not notice:
                 return 0, "{}\n"
             out = {
@@ -71,7 +80,12 @@ def run_hook(
         if clean_mode == "gemini":
             session_id = str(payload.get("session_id") or payload.get("sessionId") or "")
             event_name = str(payload.get("hook_event_name") or payload.get("hookEventName") or "BeforeAgent")
-            notice = ledger.hook_peek_unnotified("gemini", session_id, data_dir=data_dir)
+            workspace = str(payload.get("cwd") or payload.get("workspace") or "")
+            if not workspace and stdin_text is None:
+                workspace = os.getcwd()
+            notice = ledger.hook_peek_unnotified(
+                "gemini", session_id, workspace=workspace, data_dir=data_dir
+            )
             if not notice:
                 return 0, "{}\n"
             out = {
@@ -85,7 +99,12 @@ def run_hook(
         # Default: Claude Code (SessionStart / UserPromptSubmit)
         session_id = str(payload.get("session_id") or payload.get("sessionId") or "")
         event_name = str(payload.get("hook_event_name") or payload.get("hookEventName") or "UserPromptSubmit")
-        notice = ledger.hook_peek_unnotified("claude", session_id, data_dir=data_dir)
+        workspace = str(payload.get("cwd") or payload.get("workspace") or "")
+        if not workspace and stdin_text is None:
+            workspace = str(os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
+        notice = ledger.hook_peek_unnotified(
+            "claude", session_id, workspace=workspace, data_dir=data_dir
+        )
         if not notice:
             return 0, ""
         out = {

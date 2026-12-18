@@ -14,7 +14,8 @@ You share a live SQLite task ledger and mailbox (`~/.local/share/session-bridge/
 ## 1. Checking Inbox & Shared Ledger
 
 Whenever a `[session-bridge]` hook notice appears in context, or the user asks to *"check inbox"* or *"what's on the ledger"*:
-1. Call `bridge_check_inbox(target="claude", session_id="<your-session-id-if-known>")` to read and acknowledge waiting messages.
+1. Call `bridge_check_inbox(target="claude", session_id="<your-session-id-if-known>", workspace="<repo-root-or-cwd>")` to read and acknowledge direct/same-repo messages.
+   - **Scoping & Safe Auto-Ack:** Turn hooks only surface direct messages (`claude:<session-id>`) and same-repo messages matching `workspace`. Unscoped role broadcasts (`recipient="claude"` with no `workspace`) never auto-ack unless you pass `include_broadcasts=true, ack=true` (check `unscoped_broadcasts_available` in the response).
 2. Call `ledger_list_tasks()` to inspect active tasks, `status`, `ball_with` (`claude` | `antigravity` | `codex` | `gemini` | `user` | `none`), `worktree`, `branch`, and `commit_sha`.
 3. To inspect peer context, call `read_antigravity_session`, `read_codex_session`, or `read_gemini_session` with `mode="handoff"`.
 
@@ -42,10 +43,11 @@ session-bridge wait-inbox --target claude --session <your-session-id> --standby
 
 1. Record or update task state via `ledger_upsert_task(slug=..., title=..., status=..., ball_with=..., worktree=..., branch=..., commit_sha=..., summary=..., next_step=...)`.
 2. Send a structured message via `bridge_send_message`:
-   - `recipient`: `"antigravity"`, `"codex"`, `"gemini"`, or a specific session/conversation ID
+   - `recipient`: prefer a targeted `"<role>:<session-id>"` (e.g. `"antigravity:<conv-id>"`) when replying or targeting an existing session; otherwise pass bare `"antigravity"`, `"codex"`, or `"gemini"` **with** `workspace` (or `task_slug` whose `worktree` is set) so turn hooks scope to the right repo instead of broadcasting to unrelated sessions
    - `sender`: `"claude:<your-session-name-or-id>"`
    - `kind`: `"handoff"` | `"review_request"` | `"review_verdict"` | `"question"` | `"note"`
    - `task_slug`: `"<slug>"`
+   - `workspace`: `"<repo-root-or-worktree>"` (auto-canonicalized to the git repo root; auto-inherited from `task_slug.worktree` if omitted)
    - `update_task_status` / `update_ball_with`: atomically update the linked ledger row
 3. Report the returned `delivery` status honestly to the user (or use `bridge_wake_peer` if immediate execution is needed).
 

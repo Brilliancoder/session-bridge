@@ -9,7 +9,7 @@ Switching between coding agents shouldn't mean copy-pasting transcripts or guess
 - **Read-only cross-CLI session adapters**: list, read (`handoff`, `recent`, `full`, `files`/`artifacts`), and search sessions across Claude Code (`~/.claude`), Antigravity (`~/.gemini/antigravity*`), Codex CLI (`~/.codex`), and Gemini CLI (`~/.gemini/tmp`).
 - **Shared SQLite WAL task ledger** (`~/.local/share/session-bridge/bridge.db` + auto-rendered `LEDGER.md`): track task `status`, `ball_with`, git `worktree`, `branch`, `commit_sha`, `pr_url`, and warn on active worktree collisions.
 - **Cross-agent mailbox with honest wakeup UX**: `bridge_send_message` tracks active `wait-inbox` watcher PIDs and reports either `delivery: "live_wakeup"` (a watcher is running and will return within ~1 s) or `delivery: "queued_for_next_turn"` (stored in `bridge.db` until the recipient's next turn).
-- **Sub-5 ms prompt-turn hooks**: surfaces unacknowledged message previews once per message via `SessionStart` / `UserPromptSubmit` / `PreInvocation` / `BeforeAgent` hooks without blocking turns.
+- **Sub-5 ms prompt-turn hooks with repo scoping**: surfaces direct (`<role>:<session-id>`) and same-repo (`workspace`) unacknowledged messages per session via `SessionStart` / `UserPromptSubmit` / `PreInvocation` / `BeforeAgent` without distracting unrelated projects.
 - **Strict security defaults**: `0700` data directory, `0600` on `bridge.db` + `-wal`/`-shm` + `LEDGER.md`, and canonical root confinement rejecting symlink escapes and `..` traversal.
 
 ## Supported CLIs
@@ -66,6 +66,14 @@ To wait for a reply in the background from any agent or terminal (1800 s default
 session-bridge wait-inbox --target claude --session <session-id> --standby
 ```
 
+### Direct + Same-Repo Inbox Scoping
+
+To keep unrelated coding sessions across different projects quiet:
+
+- **Targeted recipients (`<role>:<session-id>`)** only match that session ID (role prefixes never wildcard-match `claude:<id>` or `antigravity:<id>`).
+- **Repo-scoped role messages** (`workspace="/path/to/repo"` or linked `task_slug` with a `worktree`, canonicalized across git worktrees to the repo root) fire turn hooks **once per session** in that repo and stay invisible to sessions in other repos.
+- **Unscoped broadcasts** (bare role with no `workspace`) never fire turn hooks and never auto-ack on generic `bridge_check_inbox(target="claude")` calls; pass `session_id` / `workspace` (or `include_broadcasts=true, ack=true` explicitly) to pull/ack them.
+
 ### Waking Antigravity (`app` vs `cli`)
 
 Antigravity Desktop App conversations (`~/.gemini/antigravity`) and CLI conversations (`~/.gemini/antigravity-cli`) use separate stores — `agy --conversation <id>` only resumes CLI threads and fails with `trajectory not found` on App threads. `bridge_send_message` surfaces `target_surface`, `dispatcher_pids`, and valid `wake_options`, and `bridge_wake_peer` (`session-bridge wake`) handles all three paths cleanly:
@@ -99,10 +107,10 @@ session-bridge list-gemini
 # Shared ledger, mailbox & wakeup
 session-bridge ledger-upsert my-task --title "Refactor auth" --status needs_review --ball-with claude
 session-bridge ledger-list
-session-bridge send --to claude --from antigravity:abc12345 --kind review_request --task my-task --subject "Ready for review" --body "See branch feat/auth"
+session-bridge send --to claude --from antigravity:abc12345 --workspace /path/to/repo --kind review_request --task my-task --subject "Ready for review" --body "See branch feat/auth"
 session-bridge wake --target antigravity --mode auto --reply-to claude
 session-bridge agy-dispatcher --timeout 14400
-session-bridge inbox --target claude
+session-bridge inbox --target claude --workspace /path/to/repo
 session-bridge watchers
 ```
 

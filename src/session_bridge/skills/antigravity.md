@@ -14,7 +14,8 @@ You share a live SQLite task ledger and mailbox (`~/.local/share/session-bridge/
 ## 1. Checking Inbox & Shared Ledger
 
 Whenever a `[session-bridge]` hook notice appears, or the user says *"check inbox"* or *"what's on the ledger"*:
-1. Call `bridge_check_inbox(target="antigravity", session_id="<this-conversation-id>")` to read and acknowledge waiting messages.
+1. Call `bridge_check_inbox(target="antigravity", session_id="<this-conversation-id>", workspace="<repo-root-if-known>")` to read and acknowledge direct/same-repo messages.
+   - **Scoping & Safe Auto-Ack:** Turn hooks only surface direct messages (`antigravity:<conversation-id>`) and same-repo messages matching your workspace; workspace-less tabs only see direct messages. Unscoped broadcasts never auto-ack unless `include_broadcasts=true, ack=true` is passed explicitly.
 2. Call `ledger_list_tasks()` to view active tasks, `status`, `ball_with` (`claude` | `antigravity` | `codex` | `gemini` | `user` | `none`), and claimed `worktree` paths.
 3. Inspect peer work via `read_claude_session`, `read_codex_session`, or `read_gemini_session` (`mode="handoff"`). Never edit inside a worktree owned by a live `busy` session without user confirmation.
 
@@ -42,9 +43,10 @@ session-bridge agy-dispatcher --timeout 14400
 
 1. Update task state via `ledger_upsert_task` (`worktree`, `branch`, `commit_sha`, `summary`, `next_step`).
 2. Call `bridge_send_message`:
-   - `recipient`: `"claude"`, `"codex"`, `"gemini"`, or a specific session ID
+   - `recipient`: prefer `"claude:<session-id>"` (or `"codex:<id>"`, `"gemini:<id>"`) when replying to a specific peer session; if starting a fresh handoff to bare `"claude"`, `"codex"`, or `"gemini"`, always pass `workspace` (or `task_slug` with `worktree`) so only that repo's hooks see it
    - `sender`: `"antigravity:<short-conversation-id>"`
    - `kind`: `"handoff"` | `"review_request"` | `"review_verdict"` | `"question"` | `"note"`
+   - `workspace`: `"<repo-root-or-worktree>"` (auto-inherited from `task_slug.worktree` if omitted)
    - `task_slug`, `update_task_status`, `update_ball_with`
 3. Tell the user the returned `delivery` state (`live_wakeup` vs `queued_for_next_turn`).
 

@@ -187,6 +187,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sm.add_argument("--body", required=True)
     p_sm.add_argument("--kind", default="note", choices=list(ledger.VALID_MESSAGE_KINDS))
     p_sm.add_argument("--task", default="")
+    p_sm.add_argument("--workspace", default="")
     p_sm.add_argument("--set-status", choices=list(ledger.VALID_TASK_STATUSES))
     p_sm.add_argument("--set-ball", choices=list(ledger.VALID_BALL_WITH))
 
@@ -194,13 +195,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_in.add_argument("--target", required=True)
     p_in.add_argument("--session", default="")
     p_in.add_argument("--task", default="")
+    p_in.add_argument("--workspace", default="")
+    p_in.add_argument("--include-broadcasts", action="store_true")
     p_in.add_argument("--all", action="store_true")
-    p_in.add_argument("--no-ack", action="store_true")
+    ack_grp = p_in.add_mutually_exclusive_group()
+    ack_grp.add_argument("--ack", action="store_true", dest="ack_flag", default=None)
+    ack_grp.add_argument("--no-ack", action="store_false", dest="ack_flag")
 
     p_wi = sub.add_parser("wait-inbox")
     p_wi.add_argument("--target", required=True)
     p_wi.add_argument("--session", default="")
     p_wi.add_argument("--task", default="")
+    p_wi.add_argument("--workspace", default="")
     p_wi.add_argument("--timeout", type=int, default=1800)
     p_wi.add_argument("--standby", action="store_true", help="Wait up to 4 hours (14400s) for standby replies.")
     p_wi.add_argument("--ack", action="store_true")
@@ -370,6 +376,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     body=ns.body,
                     kind=ns.kind,
                     task_slug=ns.task,
+                    workspace=ns.workspace,
                     update_task_status=ns.set_status,
                     update_ball_with=ns.set_ball,
                 ),
@@ -377,10 +384,35 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
         )
     elif ns.cmd == "inbox":
-        print(json.dumps(ledger.check_inbox(ns.target, ns.session, ns.task, not ns.all, not ns.no_ack), indent=2))
+        print(
+            json.dumps(
+                ledger.check_inbox(
+                    ns.target,
+                    ns.session,
+                    ns.task,
+                    not ns.all,
+                    ns.ack_flag,
+                    workspace=ns.workspace,
+                    include_broadcasts=True if ns.include_broadcasts else None,
+                ),
+                indent=2,
+            )
+        )
     elif ns.cmd == "wait-inbox":
         eff_timeout = 14400 if ns.standby and ns.timeout == 1800 else ns.timeout
-        print(json.dumps(ledger.wait_for_inbox(ns.target, ns.session, ns.task, eff_timeout, ack=ns.ack), indent=2))
+        print(
+            json.dumps(
+                ledger.wait_for_inbox(
+                    ns.target,
+                    ns.session,
+                    ns.task,
+                    eff_timeout,
+                    ack=ns.ack,
+                    workspace=ns.workspace,
+                ),
+                indent=2,
+            )
+        )
     elif ns.cmd == "watchers":
         print(json.dumps({"watchers": ledger.list_watchers()}, indent=2))
     elif ns.cmd == "wake":

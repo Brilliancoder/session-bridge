@@ -128,3 +128,94 @@ def test_stale_watcher_pruning_and_short_prefix_safety(tmp_home) -> None:
     assert ledger._recipient_matches("%", "claude", "abcdef123456") is False
     assert ledger._recipient_matches("abcdef", "claude", "abcdef123456") is True
     assert ledger._recipient_matches("claude", "claude", "abcdef123456") is True
+
+
+def test_role_prefix_bug_fixed_and_scoping_safe_auto_ack(tmp_home) -> None:
+    data_dir = tmp_home["data_dir"]
+    repo_main = tmp_home["tmp_path"] / "proj"
+    (repo_main / ".git" / "worktrees" / "wt1").mkdir(parents=True)
+    wt_dir = tmp_home["tmp_path"] / "wt1"
+    wt_dir.mkdir(parents=True)
+    (wt_dir / ".git").write_text(f"gitdir: {repo_main / '.git' / 'worktrees' / 'wt1'}\n", encoding="utf-8")
+    (repo_main / ".git" / "worktrees" / "wt1" / "commondir").write_text("../..\n", encoding="utf-8")
+
+    # Canonicalization resolves linked git worktree to the main repo root
+    canon_main = ledger.canonicalize_workspace(str(repo_main))
+    canon_wt = ledger.canonicalize_workspace(str(wt_dir / "subdir"))
+    assert canon_main == canon_wt
+
+    # Direct message addressed as role:<session> must NEVER leak to bare role or other sessions
+    assert ledger._recipient_matches("claude:beautiful-heisenberg", "claude") is False
+    assert ledger._recipient_matches("claude:beautiful-heisenberg", "claude", "other-session-123") is False
+    assert ledger._recipient_matches("claude:beautiful-heisenberg", "claude", "beautiful") is True
+    assert ledger._recipient_matches("antigravity:2e1a84a1", "antigravity") is False
+    assert ledger._recipient_matches("antigravity:2e1a84a1", "antigravity", "ea62c4e2") is False
+    assert ledger._recipient_matches("antigravity:2e1a84a1", "antigravity", "2e1a84a1-full-uuid") is True
+
+    # Linked task worktree is inherited into message workspace automatically
+    ledger.upsert_task(
+        slug="wt-task",
+        title="Worktree scoped task",
+        status="needs_review",
+        ball_with="claude",
+        worktree=str(wt_dir),
+        data_dir=data_dir,
+    )
+    scoped = ledger.send_message(
+        recipient="claude",
+        sender="antigravity:2e1a84a1",
+        subject="Repo review",
+        body="Check worktree",
+        task_slug="wt-task",
+        data_dir=data_dir,
+    )
+    assert scoped["workspace"] == canon_main
+    assert "routing_warning" not in scoped
+
+    # Unscoped bare broadcast
+    ledger.send_message(
+        recipient="claude",
+        sender="antigravity:2e1a84a1",
+        subject="General broadcast",
+        body="Anyone around",
+        data_dir=data_dir,
+    )
+    # Direct message to specific session
+    ledger.send_message(
+        recipient="claude:target-sess-99",
+        sender="antigravity:2e1a84a1",
+        subject="Direct reply",
+        body="Just for target-sess-99",
+        data_dir=data_dir,
+    )
+
+    # 1. Generic unscoped read returns role messages (not direct msg to another session),
+    #    and does NOT auto-ack by default (ack=None).
+    broad = ledger.check_inbox("claude", data_dir=data_dir)
+    broad_subjects = [m["subject"] for m in broad["messages"]]
+    assert "Direct reply" not in broad_subjects
+    assert "Repo review" in broad_subjects
+    assert "General broadcast" in broad_subjects
+    assert broad["acknowledged_ids"] == []
+    assert "ack_skipped_reason" in broad
+
+    # 2. Scoped read by workspace only returns same-repo messages, auto-acks the scoped msg,
+    #    and reports unscoped_broadcasts_available without acking the broadcast.
+    scoped_read = ledger.check_inbox("claude", workspace=str(wt_dir), data_dir=data_dir)
+    assert [m["subject"] for m in scoped_read["messages"]] == ["Repo review"]
+    assert len(scoped_read["acknowledged_ids"]) == 1
+    assert scoped_read["unscoped_broadcasts_available"] == 1
+
+    # 3. Direct session read returns only the direct message and auto-acks it.
+    direct_read = ledger.check_inbox("claude", session_id="target-sess-99", data_dir=data_dir)
+    assert [m["subject"] for m in direct_read["messages"]] == ["Direct reply"]
+    assert len(direct_read["acknowledged_ids"]) == 1
+
+    # 4. Unscoped broadcast is still unread until explicitly acknowledged with ack=True.
+    still_unread = ledger.check_inbox("claude", data_dir=data_dir)
+    assert [m["subject"] for m in still_unread["messages"]] == ["General broadcast"]
+    assert still_unread["acknowledged_ids"] == []
+
+    explicit_ack = ledger.check_inbox("claude", include_broadcasts=True, ack=True, data_dir=data_dir)
+    assert len(explicit_ack["acknowledged_ids"]) == 1
+    assert ledger.check_inbox("claude", data_dir=data_dir)["messages"] == []

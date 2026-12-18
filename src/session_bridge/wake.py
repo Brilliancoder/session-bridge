@@ -49,6 +49,7 @@ def build_spawn_prompt(
     custom_prompt: str = "",
     task_slug: str = "",
     target_title: str = "",
+    workspace: str = "",
 ) -> str:
     """Build a self-contained prompt for a fresh Antigravity responder turn."""
     lines: List[str] = [
@@ -72,9 +73,14 @@ def build_spawn_prompt(
                 f"2. If you need prior context from the original Antigravity conversation{title_hint}, "
                 f"call `read_antigravity_session(session=\"{target_id}\", mode=\"handoff\")`."
             )
+    elif workspace.strip():
+        lines.append(
+            f"1. Call `bridge_check_inbox(target=\"antigravity\", workspace=\"{workspace.strip()}\")` "
+            "to read waiting requests."
+        )
     else:
         lines.append(
-            "1. Call `bridge_check_inbox(target=\"antigravity\")` to read waiting requests."
+            "1. Call `bridge_check_inbox(target=\"antigravity\", include_broadcasts=True)` to read waiting requests."
         )
 
     step_num = 3 if target_id else 2
@@ -264,6 +270,7 @@ def wake_peer(
             custom_prompt=prompt,
             task_slug=task_slug,
             target_title=target_title,
+            workspace=workspace,
         )
         cmd = [agy_exe, "--print", prompt_text]
 

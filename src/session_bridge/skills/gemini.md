@@ -14,7 +14,7 @@ You share a live SQLite task ledger and mailbox (`~/.local/share/session-bridge/
 ## 1. Checking Inbox & Shared Ledger
 
 Whenever a `[session-bridge]` hook notice appears (from `SessionStart` or `BeforeAgent`), or the user asks to *"check inbox"* or *"what's on the ledger"*:
-1. Call `bridge_check_inbox(target="gemini")` to read and acknowledge waiting messages.
+1. Call `bridge_check_inbox(target="gemini", session_id="<your-session-id-if-known>", workspace="<repo-root-or-cwd>")` to read and acknowledge direct/same-repo messages (turn hooks stay quiet on unscoped broadcasts and other repos).
 2. Call `ledger_list_tasks()` to view active tasks, `status`, `ball_with`, and claimed `worktree` paths.
 3. Read peer sessions with `read_claude_session`, `read_antigravity_session`, or `read_codex_session` (`mode="handoff"`).
 
@@ -35,7 +35,7 @@ session-bridge wait-inbox --target gemini --standby
 ## 3. Handing Off or Reviewing
 
 1. Update task state via `ledger_upsert_task`.
-2. Send a structured message via `bridge_send_message(recipient=..., sender="gemini:<session-id>", ...)`.
+2. Send a structured message via `bridge_send_message(recipient="<role>:<session-id>" | "<role>", sender="gemini:<session-id>", workspace="<repo-root-or-worktree>", ...)` — prefer targeted `<role>:<session-id>` or always include `workspace`/`task_slug` so other repos stay quiet.
 3. Report the returned `delivery` state (`live_wakeup` vs `queued_for_next_turn`).
 
 ## 4. External A2A Agents & CLI Fallback

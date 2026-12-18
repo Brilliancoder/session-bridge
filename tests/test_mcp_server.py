@@ -97,6 +97,73 @@ def test_mcp_initialize_list_and_tools_newline(tmp_home) -> None:
 
     sent = json.loads(resps[5]["result"]["content"][0]["text"])
     assert sent["delivery"] == "queued_for_next_turn"
+    assert "routing_warning" in sent
+
+
+def test_mcp_check_inbox_scoping_and_safe_auto_ack(tmp_home) -> None:
+    home = tmp_home["home"]
+    data_dir = tmp_home["data_dir"]
+    resps = _run_stdio(
+        [
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "bridge_send_message",
+                    "arguments": {
+                        "recipient": "claude",
+                        "sender": "antigravity:conv1",
+                        "subject": "Unscoped note",
+                        "body": "Body 1",
+                    },
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "bridge_send_message",
+                    "arguments": {
+                        "recipient": "claude:sess-alpha",
+                        "sender": "antigravity:conv1",
+                        "subject": "Direct note",
+                        "body": "Body 2",
+                    },
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "bridge_check_inbox",
+                    "arguments": {"target": "claude"},
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "bridge_check_inbox",
+                    "arguments": {"target": "claude", "session_id": "sess-alpha"},
+                },
+            },
+        ],
+        home=home,
+        data_dir=data_dir,
+    )
+    unscoped_read = json.loads(resps[2]["result"]["content"][0]["text"])
+    assert [m["subject"] for m in unscoped_read["messages"]] == ["Unscoped note"]
+    assert unscoped_read["acknowledged_ids"] == []
+    assert "ack_skipped_reason" in unscoped_read
+
+    direct_read = json.loads(resps[3]["result"]["content"][0]["text"])
+    assert [m["subject"] for m in direct_read["messages"]] == ["Direct note"]
+    assert len(direct_read["acknowledged_ids"]) == 1
+    assert direct_read["unscoped_broadcasts_available"] == 1
 
 
 def test_mcp_content_length_framing(tmp_home) -> None:

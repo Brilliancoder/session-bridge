@@ -191,6 +191,7 @@ def run_dispatcher(
                     custom_prompt=custom_prompt,
                     task_slug=task_slug,
                     target_title=target_title,
+                    workspace=str(payload.get("workspace") or ""),
                 )
 
                 created = create_app_conversation(

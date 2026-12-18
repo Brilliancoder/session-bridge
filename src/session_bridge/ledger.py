@@ -28,6 +28,7 @@ VALID_TASK_STATUSES = (
     "done",
 )
 VALID_BALL_WITH = ("claude", "antigravity", "codex", "gemini", "user", "none")
+KNOWN_ROLES = ("claude", "antigravity", "codex", "gemini")
 VALID_MESSAGE_KINDS = (
     "handoff",
     "review_request",
@@ -63,6 +64,7 @@ CREATE TABLE IF NOT EXISTS messages (
     task_slug TEXT NOT NULL DEFAULT '',
     sender TEXT NOT NULL,
     recipient TEXT NOT NULL,
+    workspace TEXT NOT NULL DEFAULT '',
     kind TEXT NOT NULL DEFAULT 'note',
     subject TEXT NOT NULL,
     body TEXT NOT NULL,
@@ -72,8 +74,17 @@ CREATE TABLE IF NOT EXISTS messages (
     acked_by TEXT
 );
 
+CREATE TABLE IF NOT EXISTS message_notifications (
+    message_id INTEGER NOT NULL,
+    session_key TEXT NOT NULL,
+    notified_at TEXT NOT NULL,
+    PRIMARY KEY (message_id, session_key)
+);
+
 CREATE INDEX IF NOT EXISTS idx_messages_recipient_ack ON messages(recipient, acked_at);
+CREATE INDEX IF NOT EXISTS idx_messages_ack ON messages(acked_at);
 CREATE INDEX IF NOT EXISTS idx_messages_task ON messages(task_slug);
+CREATE INDEX IF NOT EXISTS idx_msg_notif_session ON message_notifications(session_key);
 
 -- Heartbeat rows written by each running `wait-inbox`; cleared on exit/timeout.
 -- Used by send_message to report whether delivery is live_wakeup or queued_for_next_turn.
@@ -82,6 +93,7 @@ CREATE TABLE IF NOT EXISTS watchers (
     target TEXT NOT NULL,
     session_prefix TEXT NOT NULL DEFAULT '',
     task_slug TEXT NOT NULL DEFAULT '',
+    workspace TEXT NOT NULL DEFAULT '',
     kind TEXT NOT NULL DEFAULT 'inbox',
     pid INTEGER NOT NULL,
     started_at TEXT NOT NULL,
@@ -122,10 +134,15 @@ def _connect(data_dir: Optional[Path] = None) -> Tuple[sqlite3.Connection, Path,
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=3000")
     conn.executescript(SCHEMA_SQL)
-    try:
-        conn.execute("ALTER TABLE watchers ADD COLUMN kind TEXT NOT NULL DEFAULT 'inbox'")
-    except sqlite3.OperationalError:
-        pass
+    for alter_sql in (
+        "ALTER TABLE watchers ADD COLUMN kind TEXT NOT NULL DEFAULT 'inbox'",
+        "ALTER TABLE watchers ADD COLUMN workspace TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE messages ADD COLUMN workspace TEXT NOT NULL DEFAULT ''",
+    ):
+        try:
+            conn.execute(alter_sql)
+        except sqlite3.OperationalError:
+            pass
     paths.enforce_db_permissions(base, db_path)
     return conn, base, db_path, ledger_md_path
 
@@ -193,8 +210,10 @@ def _render_ledger_md(conn: sqlite3.Connection, db_path: Path, ledger_md_path: P
     else:
         for m in unread:
             task_part = f" (`{m['task_slug']}`)" if m["task_slug"] else ""
+            ws = str(m.get("workspace") or "").strip()
+            ws_part = f" [ws: `{Path(ws).name or ws}`]" if ws else ""
             lines.append(
-                f"- **#{m['id']} [{m['kind']}]** `{m['sender']}` -> **`{m['recipient']}`**{task_part} ({m['created_at']}): **{m['subject']}**"
+                f"- **#{m['id']} [{m['kind']}]** `{m['sender']}` -> **`{m['recipient']}`**{task_part}{ws_part} ({m['created_at']}): **{m['subject']}**"
             )
     lines.append("")
 
@@ -351,51 +370,147 @@ def list_tasks(
         conn.close()
 
 
-def _recipient_matches(recipient: str, target: str, session_id: str = "") -> bool:
-    """Return True if a watcher on ``(target, session_id)`` matches ``recipient``.
+def _split_recipient(raw: str) -> Tuple[str, str]:
+    """Split a recipient/target into ``(role, session_id)``.
 
-    Exact match works for any length (e.g. ``'claude'`` == ``'claude'``).
-    Prefix matching requires both sides to be at least 6 characters so short
-    tokens or single characters never falsely match UUIDs.
+    Bare known roles (e.g. ``'claude'``) return ``('claude', '')``.
+    Prefixed direct targets (e.g. ``'claude:beautiful-heisenberg'``) return
+    ``('claude', 'beautiful-heisenberg')``.
+    Unprefixed IDs or special targets return ``('', normalized)``.
     """
-    r = recipient.strip().lower()
-    if not r:
+    s = (raw or "").strip().lower()
+    if not s:
+        return "", ""
+    if s in KNOWN_ROLES:
+        return s, ""
+    if ":" in s:
+        prefix, rest = s.split(":", 1)
+        clean_rest = rest.strip()
+        if prefix in KNOWN_ROLES and clean_rest:
+            return prefix, clean_rest
+    return "", s
+
+
+def _id_matches(a: str, b: str) -> bool:
+    """Return True if two session/target IDs match exactly or via >=6-char prefix."""
+    ka = (a or "").strip().lower()
+    kb = (b or "").strip().lower()
+    if not ka or not kb:
         return False
-    for raw_key in (target, session_id):
-        key = raw_key.strip().lower()
-        if not key:
-            continue
-        if r == key:
-            return True
-        if len(r) >= 6 and len(key) >= 6 and (key.startswith(r) or r.startswith(key)):
-            return True
-    return False
+    if ka == kb:
+        return True
+    return len(ka) >= 6 and len(kb) >= 6 and (ka.startswith(kb) or kb.startswith(ka))
 
 
-def _recipient_clause(target: str, session_id: str = "") -> Tuple[str, List[str]]:
-    """Build a parameterized SQL WHERE fragment matching ``target`` or ``session_id``."""
-    t = target.strip().lower()
-    s = session_id.strip().lower()
-    clauses: List[str] = []
-    params: List[str] = []
-    for key in (t, s):
-        if not key:
+def canonicalize_workspace(path_str: str) -> str:
+    """Resolve a working directory or git worktree path to its canonical repo root.
+
+    Uses pure-Python filesystem traversal (no subprocesses) so hooks stay <5 ms.
+    """
+    raw = (path_str or "").strip()
+    if not raw:
+        return ""
+    expanded = os.path.expanduser(raw)
+    try:
+        p = Path(expanded).resolve()
+    except OSError:
+        p = Path(os.path.normpath(expanded))
+
+    for cur in (p, *p.parents):
+        git_entry = cur / ".git"
+        try:
+            if git_entry.is_dir():
+                return str(cur).rstrip("/") or str(cur)
+            if git_entry.is_file():
+                txt = git_entry.read_text(encoding="utf-8", errors="ignore")
+                gitdir_raw = ""
+                for line in txt.splitlines():
+                    if line.lower().startswith("gitdir:"):
+                        gitdir_raw = line.split(":", 1)[1].strip()
+                        break
+                if gitdir_raw:
+                    gd = Path(gitdir_raw)
+                    if not gd.is_absolute():
+                        gd = cur / gd
+                    try:
+                        gd = gd.resolve()
+                    except OSError:
+                        gd = Path(os.path.normpath(str(gd)))
+                    commondir_file = gd / "commondir"
+                    try:
+                        if commondir_file.is_file():
+                            cd_raw = commondir_file.read_text(encoding="utf-8", errors="ignore").strip()
+                            if cd_raw:
+                                cd = Path(cd_raw)
+                                if not cd.is_absolute():
+                                    cd = gd / cd
+                                try:
+                                    cd = cd.resolve()
+                                except OSError:
+                                    cd = Path(os.path.normpath(str(cd)))
+                                if cd.name == ".git":
+                                    return str(cd.parent).rstrip("/") or str(cd.parent)
+                    except OSError:
+                        pass
+                    gd_norm = str(gd).replace("\\", "/")
+                    if "/.git/worktrees/" in gd_norm:
+                        prefix = gd_norm.split("/.git/worktrees/", 1)[0]
+                        if prefix:
+                            return prefix.rstrip("/") or prefix
+                return str(cur).rstrip("/") or str(cur)
+        except OSError:
             continue
-        if key == s and s == t:
-            continue
-        clauses.append("recipient = ?")
-        params.append(key)
-        if len(key) >= 6:
-            clauses.append(
-                "(length(recipient) >= 6 AND ("
-                "substr(?, 1, length(recipient)) = recipient "
-                "OR substr(recipient, 1, length(?)) = ?"
-                "))"
-            )
-            params.extend([key, key, key])
-    if not clauses:
-        return "1=1", []
-    return "(" + " OR ".join(clauses) + ")", params
+
+    norm = str(p).replace("\\", "/")
+    for marker in ("/.claude/worktrees/", "/.git/worktrees/"):
+        if marker in norm:
+            prefix = norm.split(marker, 1)[0]
+            if prefix:
+                return prefix.rstrip("/") or prefix
+    return norm.rstrip("/") or norm
+
+
+def _recipient_matches(
+    recipient: str,
+    target: str,
+    session_id: str = "",
+    *,
+    msg_workspace: str = "",
+    caller_workspace: str = "",
+    include_broadcasts: bool = True,
+) -> bool:
+    """Return True if a caller/watcher matches ``recipient`` under Direct + Same-Repo scoping."""
+    rec_role, rec_sid = _split_recipient(recipient)
+    if not rec_role and not rec_sid:
+        return False
+
+    tgt_role, tgt_sid = _split_recipient(target)
+    cal_role, cal_sid = _split_recipient(session_id)
+    caller_role = tgt_role or cal_role
+    caller_sids = [x for x in (tgt_sid, cal_sid) if x]
+
+    # Direct message (<role>:<id> or bare <id> / special target): ignore workspace, require ID match.
+    if rec_sid:
+        if rec_role and caller_role and rec_role != caller_role:
+            return False
+        return any(_id_matches(rec_sid, sid) for sid in caller_sids)
+
+    # Role message (bare 'claude', 'antigravity', 'codex', 'gemini').
+    if caller_role != rec_role:
+        return False
+
+    mw = canonicalize_workspace(msg_workspace)
+    cw = canonicalize_workspace(caller_workspace)
+    if mw:
+        if cw:
+            return mw == cw
+        return bool(include_broadcasts and not caller_sids)
+    return bool(include_broadcasts)
+
+
+def _is_direct_or_scoped(msg: Dict[str, Any], task_slug_filter: str = "") -> bool:
+    _, rec_sid = _split_recipient(str(msg.get("recipient") or ""))
+    return bool(rec_sid or str(msg.get("workspace") or "").strip() or task_slug_filter.strip())
 
 
 def _prune_and_fetch_watchers(conn: sqlite3.Connection, base: Path, db_path: Path) -> List[Dict[str, Any]]:
@@ -438,6 +553,7 @@ def _live_watchers_for(
     db_path: Path,
     recipient: str,
     task_slug: str = "",
+    workspace: str = "",
     kind: Optional[str] = "inbox",
 ) -> List[Dict[str, Any]]:
     live: List[Dict[str, Any]] = []
@@ -446,7 +562,16 @@ def _live_watchers_for(
             continue
         if r["task_slug"] and r["task_slug"] != task_slug:
             continue
-        if _recipient_matches(recipient, r["target"], r["session_prefix"]):
+        caller_ws = str(r.get("workspace") or "")
+        include_bcast = not r["session_prefix"] and not caller_ws
+        if _recipient_matches(
+            recipient,
+            r["target"],
+            r["session_prefix"],
+            msg_workspace=workspace,
+            caller_workspace=caller_ws,
+            include_broadcasts=include_bcast,
+        ):
             live.append(r)
     return live
 
@@ -456,18 +581,21 @@ def _register_watcher(
     session_id: str,
     task_slug: str,
     timeout_seconds: int,
+    workspace: str = "",
     data_dir: Optional[Path] = None,
     kind: str = "inbox",
 ) -> int:
     conn, base, db_path, _ = _connect(data_dir)
+    canon_ws = canonicalize_workspace(workspace)
     try:
         cur = conn.execute(
-            "INSERT INTO watchers (target, session_prefix, task_slug, kind, pid, started_at, expires_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO watchers (target, session_prefix, task_slug, workspace, kind, pid, started_at, expires_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 target.strip().lower(),
                 session_id.strip().lower(),
                 task_slug.strip(),
+                canon_ws,
                 kind.strip().lower() or "inbox",
                 os.getpid(),
                 _now_iso(),
@@ -518,6 +646,7 @@ def send_message(
     sender: str,
     kind: str = "note",
     task_slug: str = "",
+    workspace: str = "",
     update_task_status: Optional[str] = None,
     update_ball_with: Optional[str] = None,
     data_dir: Optional[Path] = None,
@@ -537,31 +666,39 @@ def send_message(
     clean_slug = task_slug.strip()
     conn, base, db_path, ledger_md_path = _connect(data_dir)
     try:
+        t_row = None
+        if clean_slug:
+            t_row = conn.execute("SELECT * FROM tasks WHERE slug = ?", (clean_slug,)).fetchone()
+
+        resolved_ws = canonicalize_workspace(workspace)
+        if not resolved_ws and t_row and str(t_row["worktree"] or "").strip():
+            resolved_ws = canonicalize_workspace(str(t_row["worktree"]))
+
         cur = conn.execute(
             """
-            INSERT INTO messages (task_slug, sender, recipient, kind, subject, body, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO messages (task_slug, sender, recipient, workspace, kind, subject, body, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (clean_slug, sender.strip() or "unknown", rec, kind, subject.strip(), body, now),
+            (clean_slug, sender.strip() or "unknown", rec, resolved_ws, kind, subject.strip(), body, now),
         )
         msg_id = cur.lastrowid
 
         updated_task = None
-        if clean_slug and (update_task_status is not None or update_ball_with is not None):
-            t_row = conn.execute("SELECT * FROM tasks WHERE slug = ?", (clean_slug,)).fetchone()
-            if t_row:
-                new_status = update_task_status if update_task_status is not None else t_row["status"]
-                new_ball = update_ball_with if update_ball_with is not None else t_row["ball_with"]
-                conn.execute(
-                    "UPDATE tasks SET status = ?, ball_with = ?, updated_by = ?, updated_at = ? WHERE slug = ?",
-                    (new_status, new_ball, sender.strip(), now, clean_slug),
-                )
-                updated_task = {"slug": clean_slug, "status": new_status, "ball_with": new_ball}
+        if clean_slug and (update_task_status is not None or update_ball_with is not None) and t_row:
+            new_status = update_task_status if update_task_status is not None else t_row["status"]
+            new_ball = update_ball_with if update_ball_with is not None else t_row["ball_with"]
+            conn.execute(
+                "UPDATE tasks SET status = ?, ball_with = ?, updated_by = ?, updated_at = ? WHERE slug = ?",
+                (new_status, new_ball, sender.strip(), now, clean_slug),
+            )
+            updated_task = {"slug": clean_slug, "status": new_status, "ball_with": new_ball}
 
         _commit_and_secure(conn, base, db_path)
         _render_ledger_md(conn, db_path, ledger_md_path)
         watcher_kind = "dispatcher" if rec == "antigravity-dispatcher" else "inbox"
-        watchers = _live_watchers_for(conn, base, db_path, rec, clean_slug, kind=watcher_kind)
+        watchers = _live_watchers_for(
+            conn, base, db_path, rec, clean_slug, workspace=resolved_ws, kind=watcher_kind
+        )
         watcher_pids = [int(w["pid"]) for w in watchers]
         dispatchers = _live_watchers_for(
             conn, base, db_path, "antigravity-dispatcher", "", kind="dispatcher"
@@ -571,12 +708,20 @@ def send_message(
         res: Dict[str, Any] = {
             "message_id": msg_id,
             "recipient": rec,
+            "workspace": resolved_ws,
             "kind": kind,
             "task_slug": clean_slug,
             "subject": subject.strip(),
             "created_at": now,
             "watcher_pids": watcher_pids,
         }
+        rec_role, rec_sid = _split_recipient(rec)
+        if rec_role in KNOWN_ROLES and not rec_sid and not resolved_ws:
+            res["routing_warning"] = (
+                f"Unscoped broadcast sent to bare role '{rec_role}' without a session_id or workspace. "
+                "Turn hooks stay silent on unscoped broadcasts so unrelated sessions aren't distracted; "
+                f"prefer recipient='{rec_role}:<session_id>' or pass workspace='/path/to/repo' (or a task_slug with a worktree)."
+            )
         if watchers:
             res["delivery"] = DELIVERY_LIVE
             res["delivery_note"] = (
@@ -586,19 +731,19 @@ def send_message(
         else:
             res["delivery"] = DELIVERY_QUEUED
             target_surface = ""
-            resolved_id = rec
-            if rec == "antigravity":
+            resolved_id = rec_sid or rec
+            if rec_role == "antigravity" and not rec_sid:
                 target_surface = "antigravity"
-            elif len(rec) >= 6:
+            elif rec != "antigravity-dispatcher" and (rec_role == "antigravity" or not rec_role) and len(resolved_id) >= 6:
                 try:
                     from .adapters import antigravity
 
-                    agy_meta = antigravity.resolve_antigravity_target(rec, home=home)
+                    agy_meta = antigravity.resolve_antigravity_target(resolved_id, home=home)
                 except Exception:
                     agy_meta = None
                 if agy_meta:
                     target_surface = str(agy_meta.get("surface") or "")
-                    resolved_id = str(agy_meta.get("conversation_id") or rec)
+                    resolved_id = str(agy_meta.get("conversation_id") or resolved_id)
 
             wake_options: List[str] = []
             if target_surface == "cli":
@@ -653,8 +798,10 @@ def check_inbox(
     session_id: str = "",
     task_slug: str = "",
     unread_only: bool = True,
-    ack: bool = True,
+    ack: Optional[bool] = None,
     limit: int = 20,
+    workspace: str = "",
+    include_broadcasts: Optional[bool] = None,
     data_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     _, db_path, ledger_md_path = _resolve_storage(data_dir)
@@ -662,28 +809,67 @@ def check_inbox(
         return {"messages": [], "acknowledged_ids": []}
     conn, base, db_path, ledger_md_path = _connect(data_dir)
     try:
-        rec_sql, params = _recipient_clause(target, session_id)
-        clauses = [rec_sql]
+        tgt_role, tgt_sid = _split_recipient(target)
+        cal_role, cal_sid = _split_recipient(session_id)
+        caller_role = tgt_role or cal_role
+        cw = canonicalize_workspace(workspace)
+        clean_slug = task_slug.strip()
+
+        is_scoped = bool(tgt_sid or session_id.strip() or cw or clean_slug)
+        eff_include_broadcasts = (not is_scoped) if include_broadcasts is None else bool(include_broadcasts)
+
+        clauses: List[str] = []
+        params: List[str] = []
         if unread_only:
             clauses.append("acked_at IS NULL")
-        if task_slug.strip():
+        if clean_slug:
             clauses.append("task_slug = ?")
-            params.append(task_slug.strip())
-
-        where = " AND ".join(clauses)
-        rows = [
+            params.append(clean_slug)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        candidates = [
             dict(r)
             for r in conn.execute(
-                f"SELECT * FROM messages WHERE {where} ORDER BY id ASC LIMIT ?",
-                [*params, limit],
+                f"SELECT * FROM messages {where} ORDER BY id ASC",
+                params,
             ).fetchall()
         ]
+        rows: List[Dict[str, Any]] = []
+        for r in candidates:
+            if _recipient_matches(
+                str(r.get("recipient") or ""),
+                target,
+                session_id,
+                msg_workspace=str(r.get("workspace") or ""),
+                caller_workspace=cw,
+                include_broadcasts=eff_include_broadcasts,
+            ):
+                rows.append(r)
+                if len(rows) >= max(1, limit):
+                    break
+
         acked_ids: List[int] = []
-        if ack and rows:
-            now = _now_iso()
-            who = f"{target}:{session_id}".strip(":")
-            acked_ids = [int(r["id"]) for r in rows if not r["acked_at"]]
-            if acked_ids:
+        ack_skipped_reason = ""
+        if rows:
+            to_ack: List[int] = []
+            if ack is True:
+                to_ack = [int(r["id"]) for r in rows if not r["acked_at"]]
+            elif ack is None:
+                if not is_scoped:
+                    ack_skipped_reason = (
+                        "Unscoped inbox check left messages unacknowledged; pass ack=true or "
+                        "scope by session_id / workspace / task_slug to auto-ack."
+                    )
+                else:
+                    to_ack = [
+                        int(r["id"])
+                        for r in rows
+                        if not r["acked_at"] and _is_direct_or_scoped(r, clean_slug)
+                    ]
+
+            if to_ack:
+                now = _now_iso()
+                who = f"{target}:{session_id}".strip(":")
+                acked_ids = to_ack
                 placeholders = ",".join("?" for _ in acked_ids)
                 conn.execute(
                     f"UPDATE messages SET acked_at = ?, notified_at = COALESCE(notified_at, ?), acked_by = ? "
@@ -693,10 +879,24 @@ def check_inbox(
                 _commit_and_secure(conn, base, db_path)
                 _render_ledger_md(conn, db_path, ledger_md_path)
                 for r in rows:
-                    if r["id"] in acked_ids:
+                    if int(r["id"]) in acked_ids:
                         r["acked_at"] = now
                         r["acked_by"] = who
-        return {"messages": rows, "acknowledged_ids": acked_ids}
+
+        out: Dict[str, Any] = {"messages": rows, "acknowledged_ids": acked_ids}
+        if ack_skipped_reason:
+            out["ack_skipped_reason"] = ack_skipped_reason
+        if unread_only and not eff_include_broadcasts and caller_role:
+            bcast_count = sum(
+                1
+                for r in candidates
+                if not r.get("acked_at")
+                and str(r.get("recipient") or "").strip().lower() == caller_role
+                and not str(r.get("workspace") or "").strip()
+            )
+            if bcast_count > 0:
+                out["unscoped_broadcasts_available"] = bcast_count
+        return out
     finally:
         conn.close()
 
@@ -729,40 +929,89 @@ def ack_messages(
 def hook_peek_unnotified(
     role: str,
     session_id: str = "",
+    workspace: str = "",
     data_dir: Optional[Path] = None,
 ) -> Optional[str]:
     """Fast (<5ms) check used by SessionStart/UserPromptSubmit/PreInvocation/BeforeAgent hooks.
 
-    Marks surfaced messages ``notified_at`` so the hook notifies once without
-    acknowledging them (leaving ``acked_at`` NULL until the agent reads full
-    message bodies via ``bridge_check_inbox``).
+    Only surfaces direct messages (addressed to ``session_id`` or ``role:session_id``)
+    and same-repo messages (matching ``canonicalize_workspace(workspace)``). Tracks
+    notified state per ``(message_id, session_key)`` without acknowledging messages.
     """
     _, db_path, _ = _resolve_storage(data_dir)
     if not db_path.is_file():
         return None
+    clean_role = role.strip().lower()
+    clean_sid = session_id.strip().lower()
+    cw = canonicalize_workspace(workspace)
+    if clean_sid:
+        session_key = f"{clean_role}:{clean_sid}"
+    elif cw:
+        session_key = f"{clean_role}@ws:{cw}"
+    else:
+        session_key = clean_role
+
     conn, base, db_path, _ = _connect(data_dir)
     try:
-        rec_sql, params = _recipient_clause(role, session_id)
-        msgs = [
+        candidates = [
             dict(r)
             for r in conn.execute(
-                f"SELECT id, task_slug, sender, kind, subject, created_at FROM messages "
-                f"WHERE {rec_sql} AND acked_at IS NULL AND notified_at IS NULL ORDER BY id ASC LIMIT 10",
-                params,
+                """
+                SELECT m.id, m.task_slug, m.sender, m.recipient, m.workspace, m.kind,
+                       m.subject, m.created_at, m.notified_at
+                FROM messages m
+                WHERE m.acked_at IS NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM message_notifications n
+                      WHERE n.message_id = m.id AND n.session_key = ?
+                  )
+                ORDER BY m.id ASC
+                """,
+                (session_key,),
             ).fetchall()
         ]
+        msgs: List[Dict[str, Any]] = []
+        for m in candidates:
+            _, rec_sid = _split_recipient(str(m.get("recipient") or ""))
+            # Avoid re-notifying direct messages that were already notified prior to migration.
+            if rec_sid and m.get("notified_at"):
+                continue
+            if _recipient_matches(
+                str(m.get("recipient") or ""),
+                clean_role,
+                clean_sid,
+                msg_workspace=str(m.get("workspace") or ""),
+                caller_workspace=cw,
+                include_broadcasts=False,
+            ):
+                msgs.append(m)
+                if len(msgs) >= 10:
+                    break
         if not msgs:
             return None
+
         now = _now_iso()
         ids = [int(m["id"]) for m in msgs]
+        conn.executemany(
+            "INSERT OR IGNORE INTO message_notifications (message_id, session_key, notified_at) VALUES (?, ?, ?)",
+            [(mid, session_key, now) for mid in ids],
+        )
         placeholders = ",".join("?" for _ in ids)
-        conn.execute(f"UPDATE messages SET notified_at = ? WHERE id IN ({placeholders})", [now, *ids])
+        conn.execute(
+            f"UPDATE messages SET notified_at = COALESCE(notified_at, ?) WHERE id IN ({placeholders})",
+            [now, *ids],
+        )
         _commit_and_secure(conn, base, db_path)
 
+        check_args = [f'target="{clean_role}"']
+        if clean_sid:
+            check_args.append(f'session_id="{session_id.strip()}"')
+        if cw:
+            check_args.append(f'workspace="{cw}"')
         lines = [
-            f"[session-bridge] {len(msgs)} new cross-agent message(s) waiting for {role}"
-            + (f" ({session_id[:8]})" if session_id else "")
-            + ". Call `bridge_check_inbox` to read full details:"
+            f"[session-bridge] {len(msgs)} new cross-agent message(s) waiting for {clean_role}"
+            + (f" ({session_id.strip()[:8]})" if clean_sid else "")
+            + f". Call `bridge_check_inbox({', '.join(check_args)})` to read full details:"
         ]
         for m in msgs:
             tpart = f" [task: {m['task_slug']}]" if m["task_slug"] else ""
@@ -779,6 +1028,7 @@ def wait_for_inbox(
     timeout_seconds: int = 1800,
     poll_interval: float = 1.0,
     ack: bool = False,
+    workspace: str = "",
     data_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Block until at least one unacknowledged message arrives, or timeout.
@@ -788,7 +1038,9 @@ def wait_for_inbox(
     SIGTERM; if the process is killed hard, the stale row is pruned on the next
     watcher check or ``send_message`` call.
     """
-    watcher_id = _register_watcher(target, session_id, task_slug, timeout_seconds, data_dir=data_dir)
+    watcher_id = _register_watcher(
+        target, session_id, task_slug, timeout_seconds, workspace=workspace, data_dir=data_dir
+    )
     prev_term = None
     try:
         def _on_term(signum, frame):
@@ -808,6 +1060,7 @@ def wait_for_inbox(
                 unread_only=True,
                 ack=ack,
                 limit=10,
+                workspace=workspace,
                 data_dir=data_dir,
             )
             if res["messages"]:

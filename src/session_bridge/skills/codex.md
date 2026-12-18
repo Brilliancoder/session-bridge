@@ -13,7 +13,7 @@ You share a live SQLite task ledger and mailbox (`~/.local/share/session-bridge/
 ## 1. Checking Inbox & Shared Ledger
 
 Codex CLI does not currently emit turn-start prompt hooks, so check your inbox explicitly at the start of a handoff or whenever the user says *"check inbox"* or *"what's on the ledger"*:
-1. Call `bridge_check_inbox(target="codex")` to read and acknowledge waiting messages.
+1. Call `bridge_check_inbox(target="codex", session_id="<your-session-id-if-known>", workspace="<repo-root-or-cwd>")` to read and acknowledge direct/same-repo messages (pass `include_broadcasts=true, ack=true` only when pulling unscoped broadcasts).
 2. Call `ledger_list_tasks()` to inspect active tasks, `status`, `ball_with`, and claimed `worktree` paths.
 3. Read peer sessions with `read_claude_session`, `read_antigravity_session`, or `read_gemini_session` (`mode="handoff"`).
 
@@ -34,7 +34,7 @@ session-bridge wait-inbox --target codex --standby
 ## 3. Handing Off or Reviewing
 
 1. Update task metadata via `ledger_upsert_task`.
-2. Send the handoff or review via `bridge_send_message(recipient=..., sender="codex:<session-id>", ...)`.
+2. Send the handoff or review via `bridge_send_message(recipient="<role>:<session-id>" | "<role>", sender="codex:<session-id>", workspace="<repo-root-or-worktree>", ...)` — prefer targeted `<role>:<session-id>` or always include `workspace`/`task_slug` so other repos aren't distracted.
 3. Report the returned `delivery` state (`live_wakeup` vs `queued_for_next_turn`).
 
 ## 4. External A2A Agents & CLI Fallback

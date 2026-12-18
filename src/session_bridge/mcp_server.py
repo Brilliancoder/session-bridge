@@ -281,12 +281,13 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "recipient": {"type": "string", "description": "Agent role ('claude', 'antigravity', 'codex', 'gemini') or target session ID."},
+                "recipient": {"type": "string", "description": "Targeted role+session (e.g. 'claude:<id>'), session ID, or role ('claude', 'antigravity', 'codex', 'gemini')."},
                 "sender": {"type": "string", "description": "Sender identifier, e.g. 'claude:c5d0ca70' or 'antigravity:d3f8cbbc'."},
                 "subject": {"type": "string", "description": "Short one-line summary."},
                 "body": {"type": "string", "description": "Full markdown body (findings, commit/worktree info, verdict, next steps)."},
                 "kind": {"type": "string", "enum": list(ledger.VALID_MESSAGE_KINDS), "default": "note"},
-                "task_slug": {"type": "string", "description": "Optional linked ledger task slug."},
+                "task_slug": {"type": "string", "description": "Optional linked ledger task slug (inherits worktree scope if workspace omitted)."},
+                "workspace": {"type": "string", "description": "Optional repo/worktree path (canonicalized to git root) to scope role messages cleanly."},
                 "update_task_status": {"type": "string", "enum": list(ledger.VALID_TASK_STATUSES), "description": "Optional: update linked task status."},
                 "update_ball_with": {"type": "string", "enum": list(ledger.VALID_BALL_WITH), "description": "Optional: update linked task ball_with."},
             },
@@ -297,7 +298,8 @@ TOOLS = [
         "name": "bridge_check_inbox",
         "description": (
             "Check the shared mailbox for messages addressed to an agent role ('claude', 'antigravity', "
-            "'codex', 'gemini') or a specific session ID. Acknowledges read messages by default (ack=true)."
+            "'codex', 'gemini') or a specific session ID. Only auto-acknowledges direct or scoped "
+            "(session_id/workspace/task_slug) reads unless ack=true is passed explicitly."
         ),
         "inputSchema": {
             "type": "object",
@@ -305,8 +307,10 @@ TOOLS = [
                 "target": {"type": "string", "description": "Agent role or session ID."},
                 "session_id": {"type": "string", "description": "Optional current session/conversation ID to match direct messages."},
                 "task_slug": {"type": "string", "description": "Optional filter by task slug."},
+                "workspace": {"type": "string", "description": "Optional current repo/worktree path (canonicalized to git root) to match same-repo messages."},
+                "include_broadcasts": {"type": "boolean", "description": "Include unscoped role-wide broadcasts (defaults true for unscoped checks, false for scoped checks)."},
                 "unread_only": {"type": "boolean", "description": "Only return unacknowledged messages (default true).", "default": True},
-                "ack": {"type": "boolean", "description": "Mark returned messages acknowledged (default true).", "default": True},
+                "ack": {"type": "boolean", "description": "Mark returned messages acknowledged (defaults to auto-ack only for direct/scoped reads)."},
                 "limit": {"type": "integer", "description": "Max messages to return (default 20).", "default": 20},
             },
             "required": ["target"],
@@ -564,6 +568,7 @@ def dispatch_tool(
             body=str(args["body"]),
             kind=str(args.get("kind", "note")),
             task_slug=str(args.get("task_slug", "")),
+            workspace=str(args.get("workspace", "")),
             update_task_status=args.get("update_task_status"),
             update_ball_with=args.get("update_ball_with"),
             data_dir=data_dir,
@@ -571,13 +576,17 @@ def dispatch_tool(
         )
         return json.dumps(res, indent=2, ensure_ascii=False)
     if name == "bridge_check_inbox":
+        raw_ack = args.get("ack")
+        raw_bcast = args.get("include_broadcasts")
         res = ledger.check_inbox(
             target=str(args["target"]),
             session_id=str(args.get("session_id", "")),
             task_slug=str(args.get("task_slug", "")),
             unread_only=bool(args.get("unread_only", True)),
-            ack=bool(args.get("ack", True)),
+            ack=None if raw_ack is None else bool(raw_ack),
             limit=int(args.get("limit", 20)),
+            workspace=str(args.get("workspace", "")),
+            include_broadcasts=None if raw_bcast is None else bool(raw_bcast),
             data_dir=data_dir,
         )
         return json.dumps(res, indent=2, ensure_ascii=False)
