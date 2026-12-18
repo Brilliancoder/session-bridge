@@ -71,16 +71,18 @@ session-bridge wait-inbox --target claude --session <session-id> --standby
 To keep unrelated coding sessions across different projects quiet:
 
 - **Targeted recipients (`<role>:<session-id>`)** only match that session ID (role prefixes never wildcard-match `claude:<id>` or `antigravity:<id>`).
+- **Threaded replies (`reply_to_id` / `--reply-to`)** auto-inherit `recipient` (from the parent's `sender`), `task_slug`, `workspace`, and a `"Re: ..."` `subject` so replies stay accurately routed without manual copying.
 - **Repo-scoped role messages** (`workspace="/path/to/repo"` or linked `task_slug` with a `worktree`, canonicalized across git worktrees to the repo root) fire turn hooks **once per session** in that repo and stay invisible to sessions in other repos.
 - **Unscoped broadcasts** (bare role with no `workspace`) never fire turn hooks and never auto-ack on generic `bridge_check_inbox(target="claude")` calls; pass `session_id` / `workspace` (or `include_broadcasts=true, ack=true` explicitly) to pull/ack them.
 
-### Waking Antigravity (`app` vs `cli`)
+### Symmetric Peer Waking (Antigravity & Claude Code)
 
-Antigravity Desktop App conversations (`~/.gemini/antigravity`) and CLI conversations (`~/.gemini/antigravity-cli`) use separate stores — `agy --conversation <id>` only resumes CLI threads and fails with `trajectory not found` on App threads. `bridge_send_message` surfaces `target_surface`, `dispatcher_pids`, and valid `wake_options`, and `bridge_wake_peer` (`session-bridge wake`) handles all three paths cleanly:
+Antigravity Desktop App conversations (`~/.gemini/antigravity`) and CLI conversations (`~/.gemini/antigravity-cli`) use separate stores — `agy --conversation <id>` only resumes CLI threads and fails with `trajectory not found` on App threads. `bridge_send_message` surfaces `target_surface`, `dispatcher_pids`, and valid `wake_options`, and `bridge_wake_peer` (`session-bridge wake`) handles both Antigravity and Claude Code safely:
 
-- **Existing-thread standby:** keep an open App or CLI conversation reachable via `session-bridge wait-inbox --target antigravity --session <id> --standby`.
+- **Existing-thread standby:** keep an open Antigravity or Claude conversation reachable via `session-bridge wait-inbox --target <role> --session <id> --standby`.
 - **In-App `agy-dispatcher`:** run `session-bridge agy-dispatcher` inside an Antigravity App shell; credentials stay strictly in process memory while `wake_request` messages spawn new visible conversations inside the Antigravity App UI via `ConversationService/CreateConversation`.
-- **Context-bridged headless wake:** `session-bridge wake --target <id> --mode spawn` (supports `--blind` for blind analysis) runs a fresh headless `agy --print` responder without `--conversation`, reads the waiting inbox message, pulls handoff context (unless `--blind`), replies to the sender, and leaves a summary note for the original thread.
+- **Context-bridged headless wake (Antigravity):** `session-bridge wake --target <id> --mode spawn` (supports `--blind` for blind analysis) runs a fresh headless `agy --print` responder without `--conversation`, reads the waiting inbox message, pulls handoff context (unless `--blind`), replies to the sender, and leaves a summary note for the original thread.
+- **Symmetric Claude Code wake:** `session-bridge wake --target claude:<id> --mode auto` resumes idle/closed sessions (`claude --resume`), or runs a fresh headless `claude --print` responder when `blind=true` or when the target Claude session is `busy`.
 
 ## MCP Tools (21 total)
 
@@ -108,7 +110,9 @@ session-bridge list-gemini
 session-bridge ledger-upsert my-task --title "Refactor auth" --status needs_review --ball-with claude
 session-bridge ledger-list
 session-bridge send --to claude --from antigravity:abc12345 --workspace /path/to/repo --kind review_request --task my-task --subject "Ready for review" --body "See branch feat/auth"
+session-bridge send --reply-to 1 --from claude:def67890 --body "LGTM, approved!"
 session-bridge wake --target antigravity --mode auto --reply-to claude
+session-bridge wake --target claude:def67890 --mode auto --reply-to antigravity
 session-bridge agy-dispatcher --timeout 14400
 session-bridge inbox --target claude --workspace /path/to/repo
 session-bridge watchers

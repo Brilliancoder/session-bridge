@@ -242,3 +242,49 @@ def test_mcp_tools_list_reflects_extra_ball_with(tmp_home, monkeypatch) -> None:
     by_name = {t["name"]: t for t in resps[0]["result"]["tools"]}
     assert "maintainer" in by_name["ledger_upsert_task"]["inputSchema"]["properties"]["ball_with"]["enum"]
     assert "maintainer" in by_name["bridge_send_message"]["inputSchema"]["properties"]["update_ball_with"]["enum"]
+    assert "reply_to_id" in by_name["bridge_send_message"]["inputSchema"]["properties"]
+
+
+def test_mcp_bridge_send_message_reply_to_id(tmp_home) -> None:
+    repo = tmp_home["tmp_path"] / "repo-mcp"
+    (repo / ".git").mkdir(parents=True)
+    resps = _run_stdio(
+        [
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "bridge_send_message",
+                    "arguments": {
+                        "recipient": "claude:sess-x",
+                        "sender": "antigravity:conv-x",
+                        "subject": "Thread root",
+                        "body": "Root body",
+                        "workspace": str(repo),
+                    },
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "bridge_send_message",
+                    "arguments": {
+                        "reply_to_id": 1,
+                        "sender": "claude:sess-x",
+                        "body": "Reply body",
+                        "kind": "review_verdict",
+                    },
+                },
+            },
+        ],
+        home=tmp_home["home"],
+        data_dir=tmp_home["data_dir"],
+    )
+    reply = json.loads(resps[1]["result"]["content"][0]["text"])
+    assert reply["recipient"] == "antigravity:conv-x"
+    assert reply["subject"] == "Re: Thread root"
+    assert reply["reply_to_id"] == 1
+    assert reply["workspace"] == json.loads(resps[0]["result"]["content"][0]["text"])["workspace"]

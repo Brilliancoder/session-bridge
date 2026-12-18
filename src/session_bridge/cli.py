@@ -181,13 +181,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_ll.add_argument("--all", action="store_true")
 
     p_sm = sub.add_parser("send")
-    p_sm.add_argument("--to", required=True)
+    p_sm.add_argument("--to", default="")
     p_sm.add_argument("--from", dest="sender", required=True)
-    p_sm.add_argument("--subject", required=True)
+    p_sm.add_argument("--subject", default="")
     p_sm.add_argument("--body", required=True)
     p_sm.add_argument("--kind", default="note", choices=list(ledger.VALID_MESSAGE_KINDS))
     p_sm.add_argument("--task", default="")
     p_sm.add_argument("--workspace", default="")
+    p_sm.add_argument("--reply-to", type=int, default=None, help="Parent message ID to reply to (inherits recipient, task, workspace, subject).")
     p_sm.add_argument("--set-status", choices=list(ledger.VALID_TASK_STATUSES))
     p_sm.add_argument("--set-ball", choices=list(ledger.valid_ball_with()))
 
@@ -213,10 +214,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("watchers", help="List currently live wait-inbox and dispatcher watcher PIDs.")
 
-    p_wk = sub.add_parser("wake", help="Wake an Antigravity peer (auto, resume CLI, spawn headless, or dispatch App).")
+    p_wk = sub.add_parser("wake", help="Wake an Antigravity or Claude Code peer (auto, resume, spawn, or dispatch).")
     p_wk.add_argument("--target", default="antigravity")
     p_wk.add_argument("--mode", default="auto", choices=list(wake.VALID_WAKE_MODES))
-    p_wk.add_argument("--reply-to", default="claude")
+    p_wk.add_argument("--reply-to", default="")
     p_wk.add_argument("--prompt", default="")
     p_wk.add_argument("--blind", action="store_true", help="Do not read prior conclusions from target session.")
     p_wk.add_argument("--model", default="")
@@ -377,6 +378,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     kind=ns.kind,
                     task_slug=ns.task,
                     workspace=ns.workspace,
+                    reply_to_id=ns.reply_to,
                     update_task_status=ns.set_status,
                     update_ball_with=ns.set_ball,
                 ),

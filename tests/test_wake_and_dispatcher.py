@@ -11,9 +11,9 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 import pytest
-from conftest import seed_antigravity_session
+from conftest import seed_antigravity_session, seed_claude_session
 
-from session_bridge import dispatcher, installer, ledger, paths, wake
+from session_bridge import cli, dispatcher, installer, ledger, paths, wake
 
 
 def _seed_agy_cli_session(home: Path, conv_id: str = "cli11111-2222-3333-4444-555555555555") -> None:
@@ -239,3 +239,127 @@ def test_eperm_resilience_in_paths_and_doctor(tmp_home, monkeypatch) -> None:
     assert paths.resolve_confined_path(mcp_cfg, [home], must_be_file=True) is None
     doc = installer.doctor(home=home)
     assert doc["clients"]["claude"]["mcp"] == "permission_denied"
+
+
+def test_symmetric_claude_wake_and_send_options(tmp_home, monkeypatch, capsys) -> None:
+    import os
+
+    home = tmp_home["home"]
+    data_dir = tmp_home["data_dir"]
+    cid = "11111111-2222-3333-4444-555555555555"
+    seed_claude_session(home, session_id=cid, pid=999999)
+
+    fake_claude = tmp_home["tmp_path"] / "claude"
+    fake_claude.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    fake_claude.chmod(0o755)
+
+    # 1. send_message reports claude target_surface and wake_options
+    sent = ledger.send_message(
+        recipient=f"claude:{cid[:8]}",
+        sender="antigravity:app11111",
+        subject="Review needed",
+        body="Check PR",
+        home=home,
+        data_dir=data_dir,
+    )
+    assert sent["target_surface"] == "claude"
+    assert any("--mode resume" in opt and cid in opt for opt in sent["wake_options"])
+    assert any("--mode spawn" in opt for opt in sent["wake_options"])
+
+    # CLI send --reply-to works end-to-end
+    assert cli.main([
+        "send",
+        "--reply-to",
+        str(sent["message_id"]),
+        "--from",
+        f"claude:{cid[:8]}",
+        "--body",
+        "CLI threaded reply",
+    ]) == 0
+    cli_reply = json.loads(capsys.readouterr().out)
+    assert cli_reply["recipient"] == "antigravity:app11111"
+    assert cli_reply["subject"] == "Re: Review needed"
+
+    # 2. Auto on idle/closed Claude session resolves to resume with default reply_to='antigravity'
+    dry_resume = wake.wake_peer(
+        target=f"claude:{cid[:8]}",
+        mode="auto",
+        claude_bin=str(fake_claude),
+        home=home,
+        data_dir=data_dir,
+        dry_run=True,
+    )
+    assert dry_resume["status"] == "dry_run"
+    assert dry_resume["target_peer"] == "claude"
+    assert dry_resume["mode"] == "resume"
+    assert "--resume" in dry_resume["command"]
+    assert cid in dry_resume["command"]
+    assert "--dangerously-skip-permissions" not in dry_resume["command"]
+    assert "--print-timeout" not in dry_resume["command"]
+    assert "antigravity" in dry_resume["prompt"]
+
+    # 3. Blind wake picks spawn and instructs not to call read_claude_session
+    dry_blind = wake.wake_peer(
+        target=cid[:8],
+        mode="auto",
+        blind=True,
+        task_slug="blind-c",
+        claude_bin=str(fake_claude),
+        home=home,
+        data_dir=data_dir,
+        dry_run=True,
+    )
+    assert dry_blind["target_peer"] == "claude"
+    assert dry_blind["mode"] == "spawn"
+    assert "--resume" not in dry_blind["command"]
+    assert "BLIND MODE ENABLED" in dry_blind["prompt"]
+
+    # 4. Dispatch mode is rejected cleanly for Claude targets
+    err_disp = wake.wake_peer(
+        target="claude",
+        mode="dispatch",
+        claude_bin=str(fake_claude),
+        home=home,
+        data_dir=data_dir,
+    )
+    assert err_disp["status"] == "error"
+    assert "dispatch mode is only for Antigravity" in err_disp["error"]
+
+    # 5. Busy live Claude session refuses resume and auto-falls back to spawn
+    sess_file = home / ".claude" / "sessions" / "999999.json"
+    sess_data = json.loads(sess_file.read_text(encoding="utf-8"))
+    sess_data["pid"] = os.getpid()
+    sess_data["status"] = "busy"
+    sess_file.write_text(json.dumps(sess_data), encoding="utf-8")
+
+    err_busy = wake.wake_peer(
+        target=f"claude:{cid[:8]}",
+        mode="resume",
+        claude_bin=str(fake_claude),
+        home=home,
+        data_dir=data_dir,
+    )
+    assert err_busy["status"] == "error"
+    assert "currently busy" in err_busy["error"]
+
+    auto_busy = wake.wake_peer(
+        target=f"claude:{cid[:8]}",
+        mode="auto",
+        claude_bin=str(fake_claude),
+        home=home,
+        data_dir=data_dir,
+        dry_run=True,
+    )
+    assert auto_busy["mode"] == "spawn"
+    assert auto_busy["target_surface"] == "claude_busy"
+
+    # 6. Loop guard blocks recursive Claude wake
+    monkeypatch.setenv("SESSION_BRIDGE_WAKE_DEPTH", "1")
+    blocked = wake.wake_peer(
+        target="claude",
+        mode="spawn",
+        claude_bin=str(fake_claude),
+        home=home,
+        data_dir=data_dir,
+    )
+    assert blocked["status"] == "blocked_by_wake_depth"

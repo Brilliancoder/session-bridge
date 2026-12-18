@@ -43,12 +43,13 @@ session-bridge agy-dispatcher --timeout 14400
 
 1. Update task state via `ledger_upsert_task` (`worktree`, `branch`, `commit_sha`, `summary`, `next_step`).
 2. Call `bridge_send_message`:
+   - **Replying to a message?** Pass `reply_to_id=<parent-msg-id>` — it auto-inherits `recipient` (from the parent's `sender`), `task_slug`, `workspace`, and a `"Re: ..."` `subject`.
    - `recipient`: prefer `"claude:<session-id>"` (or `"codex:<id>"`, `"gemini:<id>"`) when replying to a specific peer session; if starting a fresh handoff to bare `"claude"`, `"codex"`, or `"gemini"`, always pass `workspace` (or `task_slug` with `worktree`) so only that repo's hooks see it
    - `sender`: `"antigravity:<short-conversation-id>"`
    - `kind`: `"handoff"` | `"review_request"` | `"review_verdict"` | `"question"` | `"note"`
    - `workspace`: `"<repo-root-or-worktree>"` (auto-inherited from `task_slug.worktree` if omitted)
    - `task_slug`, `update_task_status`, `update_ball_with`
-3. Tell the user the returned `delivery` state (`live_wakeup` vs `queued_for_next_turn`).
+3. Tell the user the returned `delivery` state (`live_wakeup` vs `queued_for_next_turn`). If Claude Code is idle/queued and needs to run immediately, call `bridge_wake_peer(target="claude:<session-id>", mode="auto")` (resumes idle sessions via `claude --resume`, or spawns headless `claude --print` when `blind=true` or the target session is busy).
 
 ## 4. External A2A Agents & CLI Fallback
 

@@ -282,17 +282,18 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "recipient": {"type": "string", "description": "Targeted role+session (e.g. 'claude:<id>'), session ID, or role ('claude', 'antigravity', 'codex', 'gemini')."},
+                "recipient": {"type": "string", "description": "Targeted role+session (e.g. 'claude:<id>'), session ID, or role ('claude', 'antigravity', 'codex', 'gemini'). Auto-inherited from parent sender when reply_to_id is set."},
                 "sender": {"type": "string", "description": "Sender identifier, e.g. 'claude:c5d0ca70' or 'antigravity:d3f8cbbc'."},
-                "subject": {"type": "string", "description": "Short one-line summary."},
+                "subject": {"type": "string", "description": "Short one-line summary (auto-prefixed 'Re: ...' from parent when omitted with reply_to_id)."},
                 "body": {"type": "string", "description": "Full markdown body (findings, commit/worktree info, verdict, next steps)."},
                 "kind": {"type": "string", "enum": list(ledger.VALID_MESSAGE_KINDS), "default": "note"},
-                "task_slug": {"type": "string", "description": "Optional linked ledger task slug (inherits worktree scope if workspace omitted)."},
-                "workspace": {"type": "string", "description": "Optional repo/worktree path (canonicalized to git root) to scope role messages cleanly."},
+                "task_slug": {"type": "string", "description": "Optional linked ledger task slug (inherited from parent when reply_to_id is set; inherits worktree scope if workspace omitted)."},
+                "workspace": {"type": "string", "description": "Optional repo/worktree path (canonicalized to git root; inherited from parent when reply_to_id is set)."},
+                "reply_to_id": {"type": "integer", "description": "Optional parent message ID to reply to; auto-inherits recipient, task_slug, workspace, and 'Re:' subject when omitted."},
                 "update_task_status": {"type": "string", "enum": list(ledger.VALID_TASK_STATUSES), "description": "Optional: update linked task status."},
                 "update_ball_with": {"type": "string", "enum": list(ledger.VALID_BALL_WITH), "description": "Optional: update linked task ball_with."},
             },
-            "required": ["recipient", "sender", "subject", "body"],
+            "required": ["sender", "body"],
         },
     },
     {
@@ -332,26 +333,26 @@ TOOLS = [
     {
         "name": "bridge_wake_peer",
         "description": (
-            "Wake an Antigravity peer safely according to its surface: 'resume' for CLI conversations, "
-            "'dispatch' when an in-App agy-dispatcher is running (creates a visible App conversation), or "
-            "'spawn' for a fresh headless `agy --print` responder (never passes `--conversation` on App "
-            "threads, avoiding 'trajectory not found'). Supports blind=true for independent blind analysis."
+            "Wake an Antigravity or Claude Code peer safely according to its surface: 'resume' for CLI/idle sessions "
+            "(`agy --conversation` on Antigravity CLI threads or `claude --resume` on idle Claude Code sessions), "
+            "'dispatch' when an in-App agy-dispatcher is running (Antigravity only), or 'spawn' for a fresh headless "
+            "`agy --print` / `claude --print` responder (supports blind=true for independent blind analysis)."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "target": {"type": "string", "description": "Antigravity conversation ID/prefix or 'antigravity'.", "default": "antigravity"},
+                "target": {"type": "string", "description": "Peer role/ID/prefix: 'antigravity[:id]', 'claude[:id]', or conversation/session ID.", "default": "antigravity"},
                 "mode": {
                     "type": "string",
                     "enum": list(wake.VALID_WAKE_MODES),
-                    "description": "auto (default), resume (CLI only), spawn (headless agy --print), or dispatch (in-App ConversationService).",
+                    "description": "auto (default), resume (CLI/idle Claude session), spawn (fresh headless --print turn), or dispatch (in-App agy-dispatcher).",
                     "default": "auto",
                 },
-                "reply_to": {"type": "string", "description": "Recipient to reply to (e.g. 'claude' or session ID).", "default": "claude"},
+                "reply_to": {"type": "string", "description": "Recipient to reply to (defaults to 'claude' for Antigravity, 'antigravity' for Claude).", "default": ""},
                 "prompt": {"type": "string", "description": "Optional explicit focus prompt."},
                 "blind": {"type": "boolean", "description": "If true, instruct responder NOT to read prior conclusions from target session.", "default": False},
                 "model": {"type": "string", "description": "Optional model override."},
-                "workspace": {"type": "string", "description": "Optional workspace path to pass via --add-dir."},
+                "workspace": {"type": "string", "description": "Optional workspace path to pass via --add-dir (and cwd for Claude Code)."},
                 "task_slug": {"type": "string", "description": "Optional linked ledger task slug."},
                 "title": {"type": "string", "description": "Optional title when dispatching a new App conversation."},
                 "timeout_seconds": {"type": "integer", "description": "Execution timeout in seconds (default 300).", "default": 300},
@@ -562,14 +563,16 @@ def dispatch_tool(
         )
         return json.dumps(res, indent=2, ensure_ascii=False)
     if name == "bridge_send_message":
+        raw_reply_to = args.get("reply_to_id")
         res = ledger.send_message(
-            recipient=str(args["recipient"]),
+            recipient=str(args.get("recipient") or ""),
             sender=str(args["sender"]),
-            subject=str(args["subject"]),
+            subject=str(args.get("subject") or ""),
             body=str(args["body"]),
             kind=str(args.get("kind", "note")),
             task_slug=str(args.get("task_slug", "")),
             workspace=str(args.get("workspace", "")),
+            reply_to_id=int(raw_reply_to) if raw_reply_to is not None else None,
             update_task_status=args.get("update_task_status"),
             update_ball_with=args.get("update_ball_with"),
             data_dir=data_dir,
@@ -602,7 +605,7 @@ def dispatch_tool(
         res = wake.wake_peer(
             target=str(args.get("target", "antigravity")),
             mode=str(args.get("mode", "auto")),
-            reply_to=str(args.get("reply_to", "claude")),
+            reply_to=str(args.get("reply_to", "")),
             prompt=str(args.get("prompt", "")),
             blind=bool(args.get("blind", False)),
             model=str(args.get("model", "")),

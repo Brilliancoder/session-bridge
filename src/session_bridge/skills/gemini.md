@@ -35,7 +35,7 @@ session-bridge wait-inbox --target gemini --standby
 ## 3. Handing Off or Reviewing
 
 1. Update task state via `ledger_upsert_task`.
-2. Send a structured message via `bridge_send_message(recipient="<role>:<session-id>" | "<role>", sender="gemini:<session-id>", workspace="<repo-root-or-worktree>", ...)` — prefer targeted `<role>:<session-id>` or always include `workspace`/`task_slug` so other repos stay quiet.
+2. Send a structured message via `bridge_send_message(reply_to_id=..., sender="gemini:<session-id>", ...)` (pass `reply_to_id` to auto-inherit `recipient`, `task_slug`, `workspace`, and `"Re: ..."` `subject`; or for fresh messages, pass targeted `<role>:<session-id>` or `<role>` with `workspace`/`task_slug`). `bridge_wake_peer` supports waking both Antigravity and Claude Code targets.
 3. Report the returned `delivery` state (`live_wakeup` vs `queued_for_next_turn`).
 
 ## 4. External A2A Agents & CLI Fallback

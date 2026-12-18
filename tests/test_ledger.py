@@ -8,6 +8,8 @@ import threading
 import time
 from pathlib import Path
 
+import pytest
+
 from session_bridge import ledger
 
 
@@ -250,3 +252,103 @@ def test_extra_ball_with_env_var(tmp_home, monkeypatch) -> None:
         data_dir=data_dir,
     )
     assert sent["updated_task"]["ball_with"] == "reviewer"
+
+
+def test_reply_to_id_inheritance_and_validation(tmp_home) -> None:
+    data_dir = tmp_home["data_dir"]
+    repo = tmp_home["tmp_path"] / "repo-reply"
+    (repo / ".git").mkdir(parents=True)
+
+    ledger.upsert_task(
+        slug="reply-task",
+        title="Reply Task",
+        status="in_progress",
+        ball_with="claude",
+        worktree=str(repo),
+        data_dir=data_dir,
+    )
+    parent = ledger.send_message(
+        recipient="claude:sess-a",
+        sender="antigravity:conv-1",
+        subject="Initial review",
+        body="Please inspect.",
+        task_slug="reply-task",
+        data_dir=data_dir,
+    )
+    pid = int(parent["message_id"])
+
+    # Reply inherits recipient, task_slug, workspace, and "Re:" subject.
+    reply1 = ledger.send_message(
+        reply_to_id=pid,
+        sender="claude:sess-a",
+        body="Looks good!",
+        data_dir=data_dir,
+    )
+    assert reply1["recipient"] == "antigravity:conv-1"
+    assert reply1["task_slug"] == "reply-task"
+    assert reply1["workspace"] == parent["workspace"]
+    assert reply1["subject"] == "Re: Initial review"
+    assert reply1["reply_to_id"] == pid
+
+    # Replying to a "Re: ..." message does not double the "Re:" prefix.
+    reply2 = ledger.send_message(
+        reply_to_id=int(reply1["message_id"]),
+        sender="antigravity:conv-1",
+        body="Thanks!",
+        data_dir=data_dir,
+    )
+    assert reply2["recipient"] == "claude:sess-a"
+    assert reply2["subject"] == "Re: Initial review"
+
+    notice = ledger.hook_peek_unnotified("claude", "sess-a", data_dir=data_dir)
+    assert notice is not None and f"[re: #{reply1['message_id']}]" in notice
+    assert f"[re: #{pid}]" in (data_dir / "LEDGER.md").read_text(encoding="utf-8")
+
+    with pytest.raises(ValueError, match="not found"):
+        ledger.send_message(reply_to_id=999999, sender="claude:s", body="b", data_dir=data_dir)
+
+    unk = ledger.send_message(
+        recipient="claude:sess-a",
+        sender="",
+        subject="Anon",
+        body="hi",
+        data_dir=data_dir,
+    )
+    with pytest.raises(ValueError, match="unknown sender"):
+        ledger.send_message(reply_to_id=int(unk["message_id"]), sender="claude:s", body="b", data_dir=data_dir)
+
+
+def test_legacy_db_migration_before_reply_to_index(tmp_home) -> None:
+    import sqlite3
+
+    data_dir = tmp_home["data_dir"]
+    data_dir.mkdir(parents=True, exist_ok=True)
+    db_path = data_dir / "bridge.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_slug TEXT NOT NULL DEFAULT '',
+            sender TEXT NOT NULL,
+            recipient TEXT NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'note',
+            subject TEXT NOT NULL,
+            body TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            notified_at TEXT,
+            acked_at TEXT,
+            acked_by TEXT
+        );
+        INSERT INTO messages (task_slug, sender, recipient, kind, subject, body, created_at)
+        VALUES ('', 'antigravity:old1', 'claude:old2', 'note', 'Legacy msg', 'Old body', '2026-01-01');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    # Opening via list_watchers / send_message must migrate columns before creating indexes.
+    assert ledger.list_watchers(data_dir=data_dir) == []
+    reply = ledger.send_message(reply_to_id=1, sender="claude:old2", body="Migrated reply", data_dir=data_dir)
+    assert reply["reply_to_id"] == 1
+    assert reply["recipient"] == "antigravity:old1"

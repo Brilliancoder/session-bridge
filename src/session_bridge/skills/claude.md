@@ -43,6 +43,7 @@ session-bridge wait-inbox --target claude --session <your-session-id> --standby
 
 1. Record or update task state via `ledger_upsert_task(slug=..., title=..., status=..., ball_with=..., worktree=..., branch=..., commit_sha=..., summary=..., next_step=...)`.
 2. Send a structured message via `bridge_send_message`:
+   - **Replying to a message?** Pass `reply_to_id=<parent-msg-id>` — it auto-inherits `recipient` (from the parent's `sender`), `task_slug`, `workspace`, and a `"Re: ..."` `subject`.
    - `recipient`: prefer a targeted `"<role>:<session-id>"` (e.g. `"antigravity:<conv-id>"`) when replying or targeting an existing session; otherwise pass bare `"antigravity"`, `"codex"`, or `"gemini"` **with** `workspace` (or `task_slug` whose `worktree` is set) so turn hooks scope to the right repo instead of broadcasting to unrelated sessions
    - `sender`: `"claude:<your-session-name-or-id>"`
    - `kind`: `"handoff"` | `"review_request"` | `"review_verdict"` | `"question"` | `"note"`

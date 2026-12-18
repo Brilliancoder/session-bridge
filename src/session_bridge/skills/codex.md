@@ -34,7 +34,7 @@ session-bridge wait-inbox --target codex --standby
 ## 3. Handing Off or Reviewing
 
 1. Update task metadata via `ledger_upsert_task`.
-2. Send the handoff or review via `bridge_send_message(recipient="<role>:<session-id>" | "<role>", sender="codex:<session-id>", workspace="<repo-root-or-worktree>", ...)` — prefer targeted `<role>:<session-id>` or always include `workspace`/`task_slug` so other repos aren't distracted.
+2. Send the handoff or review via `bridge_send_message(reply_to_id=..., sender="codex:<session-id>", ...)` (pass `reply_to_id` to auto-inherit `recipient`, `task_slug`, `workspace`, and `"Re: ..."` `subject`; or for fresh messages, pass targeted `<role>:<session-id>` or `<role>` with `workspace`/`task_slug`). `bridge_wake_peer` supports waking both Antigravity and Claude Code targets.
 3. Report the returned `delivery` state (`live_wakeup` vs `queued_for_next_turn`).
 
 ## 4. External A2A Agents & CLI Fallback

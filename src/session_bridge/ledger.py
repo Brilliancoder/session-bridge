@@ -78,6 +78,7 @@ CREATE TABLE IF NOT EXISTS messages (
     sender TEXT NOT NULL,
     recipient TEXT NOT NULL,
     workspace TEXT NOT NULL DEFAULT '',
+    reply_to_id INTEGER,
     kind TEXT NOT NULL DEFAULT 'note',
     subject TEXT NOT NULL,
     body TEXT NOT NULL,
@@ -151,11 +152,16 @@ def _connect(data_dir: Optional[Path] = None) -> Tuple[sqlite3.Connection, Path,
         "ALTER TABLE watchers ADD COLUMN kind TEXT NOT NULL DEFAULT 'inbox'",
         "ALTER TABLE watchers ADD COLUMN workspace TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE messages ADD COLUMN workspace TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE messages ADD COLUMN reply_to_id INTEGER",
     ):
         try:
             conn.execute(alter_sql)
         except sqlite3.OperationalError:
             pass
+    try:
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_reply_to ON messages(reply_to_id)")
+    except sqlite3.OperationalError:
+        pass
     paths.enforce_db_permissions(base, db_path)
     return conn, base, db_path, ledger_md_path
 
@@ -223,10 +229,11 @@ def _render_ledger_md(conn: sqlite3.Connection, db_path: Path, ledger_md_path: P
     else:
         for m in unread:
             task_part = f" (`{m['task_slug']}`)" if m["task_slug"] else ""
+            re_part = f" [re: #{m['reply_to_id']}]" if m.get("reply_to_id") else ""
             ws = str(m.get("workspace") or "").strip()
             ws_part = f" [ws: `{Path(ws).name or ws}`]" if ws else ""
             lines.append(
-                f"- **#{m['id']} [{m['kind']}]** `{m['sender']}` -> **`{m['recipient']}`**{task_part}{ws_part} ({m['created_at']}): **{m['subject']}**"
+                f"- **#{m['id']} [{m['kind']}]** `{m['sender']}` -> **`{m['recipient']}`**{task_part}{re_part}{ws_part} ({m['created_at']}): **{m['subject']}**"
             )
     lines.append("")
 
@@ -654,21 +661,23 @@ def _unregister_watcher(watcher_id: int, data_dir: Optional[Path] = None) -> Non
 
 
 def send_message(
-    recipient: str,
-    subject: str,
-    body: str,
-    sender: str,
+    recipient: str = "",
+    subject: str = "",
+    body: str = "",
+    sender: str = "unknown",
     kind: str = "note",
     task_slug: str = "",
     workspace: str = "",
+    reply_to_id: Optional[int] = None,
     update_task_status: Optional[str] = None,
     update_ball_with: Optional[str] = None,
     data_dir: Optional[Path] = None,
     home: Optional[Path] = None,
 ) -> Dict[str, Any]:
     rec = recipient.strip().lower()
-    if not rec:
-        raise ValueError("recipient must be non-empty (agent role or session_id)")
+    clean_subject = subject.strip()
+    clean_slug = task_slug.strip()
+    clean_reply_to: Optional[int] = int(reply_to_id) if reply_to_id is not None else None
     if kind not in VALID_MESSAGE_KINDS:
         raise ValueError(f"kind must be one of {VALID_MESSAGE_KINDS}, got {kind!r}")
     if update_task_status is not None and update_task_status not in VALID_TASK_STATUSES:
@@ -678,23 +687,62 @@ def send_message(
         raise ValueError(f"update_ball_with must be one of {allowed_ball}")
 
     now = _now_iso()
-    clean_slug = task_slug.strip()
     conn, base, db_path, ledger_md_path = _connect(data_dir)
     try:
+        parent_ws = ""
+        if clean_reply_to is not None:
+            parent_row = conn.execute("SELECT * FROM messages WHERE id = ?", (clean_reply_to,)).fetchone()
+            if not parent_row:
+                raise ValueError(f"reply_to_id {clean_reply_to} not found")
+            parent = dict(parent_row)
+            if not rec:
+                parent_sender = str(parent.get("sender") or "").strip().lower()
+                if not parent_sender or parent_sender == "unknown":
+                    raise ValueError(
+                        f"Parent message #{clean_reply_to} has unknown sender; pass recipient explicitly."
+                    )
+                rec = parent_sender
+            if not clean_slug:
+                clean_slug = str(parent.get("task_slug") or "").strip()
+            parent_ws = str(parent.get("workspace") or "").strip()
+            if not clean_subject:
+                parent_subj = str(parent.get("subject") or "").strip()
+                if parent_subj.lower().startswith("re:"):
+                    clean_subject = parent_subj
+                elif parent_subj:
+                    clean_subject = f"Re: {parent_subj}"
+                else:
+                    clean_subject = f"Re: #{clean_reply_to}"
+
+        if not rec:
+            raise ValueError("recipient must be non-empty (agent role, session_id, or reply_to_id)")
+
         t_row = None
         if clean_slug:
             t_row = conn.execute("SELECT * FROM tasks WHERE slug = ?", (clean_slug,)).fetchone()
 
         resolved_ws = canonicalize_workspace(workspace)
+        if not resolved_ws and parent_ws:
+            resolved_ws = canonicalize_workspace(parent_ws)
         if not resolved_ws and t_row and str(t_row["worktree"] or "").strip():
             resolved_ws = canonicalize_workspace(str(t_row["worktree"]))
 
         cur = conn.execute(
             """
-            INSERT INTO messages (task_slug, sender, recipient, workspace, kind, subject, body, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO messages (task_slug, sender, recipient, workspace, reply_to_id, kind, subject, body, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (clean_slug, sender.strip() or "unknown", rec, resolved_ws, kind, subject.strip(), body, now),
+            (
+                clean_slug,
+                sender.strip() or "unknown",
+                rec,
+                resolved_ws,
+                clean_reply_to,
+                kind,
+                clean_subject,
+                body,
+                now,
+            ),
         )
         msg_id = cur.lastrowid
 
@@ -724,9 +772,10 @@ def send_message(
             "message_id": msg_id,
             "recipient": rec,
             "workspace": resolved_ws,
+            "reply_to_id": clean_reply_to,
             "kind": kind,
             "task_slug": clean_slug,
-            "subject": subject.strip(),
+            "subject": clean_subject,
             "created_at": now,
             "watcher_pids": watcher_pids,
         }
@@ -747,6 +796,8 @@ def send_message(
             res["delivery"] = DELIVERY_QUEUED
             target_surface = ""
             resolved_id = rec_sid or rec
+            agy_meta = None
+            claude_meta = None
             if rec_role == "antigravity" and not rec_sid:
                 target_surface = "antigravity"
             elif rec != "antigravity-dispatcher" and (rec_role == "antigravity" or not rec_role) and len(resolved_id) >= 6:
@@ -759,6 +810,24 @@ def send_message(
                 if agy_meta:
                     target_surface = str(agy_meta.get("surface") or "")
                     resolved_id = str(agy_meta.get("conversation_id") or resolved_id)
+
+            if not target_surface and (
+                rec_role == "claude"
+                or (not rec_role and agy_meta is None and rec != "antigravity-dispatcher" and len(resolved_id) >= 6)
+            ):
+                if rec_sid or not rec_role:
+                    try:
+                        from .adapters import claude as claude_adapter
+
+                        claude_meta = claude_adapter.resolve_claude_target(resolved_id, home=home)
+                    except Exception:
+                        claude_meta = None
+                if claude_meta:
+                    resolved_id = str(claude_meta.get("session_id") or resolved_id)
+                    is_busy = bool(claude_meta.get("live") and claude_meta.get("status") == "busy")
+                    target_surface = "claude_busy" if is_busy else "claude"
+                elif rec_role == "claude":
+                    target_surface = "claude"
 
             wake_options: List[str] = []
             if target_surface == "cli":
@@ -775,6 +844,18 @@ def send_message(
                 )
                 wake_options.append(
                     "Ask the user to type 'check inbox' in the open Antigravity App tab"
+                )
+            elif target_surface in ("claude", "claude_busy"):
+                if claude_meta and target_surface == "claude":
+                    wake_options.append(
+                        f"session-bridge wake --target claude:{resolved_id} --mode resume"
+                    )
+                spawn_target = f"claude:{resolved_id}" if claude_meta else "claude"
+                wake_options.append(
+                    f"session-bridge wake --target {spawn_target} --mode spawn (fresh headless claude --print turn)"
+                )
+                wake_options.append(
+                    "Ask the user to prompt the target Claude Code session to check inbox"
                 )
 
             res["target_surface"] = target_surface
@@ -794,6 +875,24 @@ def send_message(
                     "Target is an Antigravity CLI conversation with no active wait-inbox watcher. "
                     "Use `bridge_wake_peer` (`mode='resume'`) or ask the user to prompt it."
                 )
+            elif target_surface == "claude_busy":
+                res["delivery_note"] = (
+                    f"Target Claude Code session ({resolved_id[:8]}) is currently busy and has no active wait-inbox watcher. "
+                    "Avoid --mode resume while busy; the hook will surface this on its next idle prompt, or use "
+                    "`bridge_wake_peer` (`mode='spawn'`) for a separate headless responder."
+                )
+            elif target_surface == "claude":
+                if claude_meta:
+                    res["delivery_note"] = (
+                        f"Target Claude Code session ({resolved_id[:8]}) has no active wait-inbox watcher. "
+                        "Use `bridge_wake_peer` (`mode='auto'` / `'resume'` / `'spawn'`) to wake it headlessly, "
+                        "or ask the user to prompt that session."
+                    )
+                else:
+                    res["delivery_note"] = (
+                        "No active wait-inbox watcher is running for Claude Code. The message is queued "
+                        "and will surface via hooks on the next matching turn, or use `bridge_wake_peer` (`mode='spawn'`)."
+                    )
             else:
                 res["delivery_note"] = (
                     "No active wait-inbox watcher is running for this recipient. The message is queued "
@@ -972,8 +1071,8 @@ def hook_peek_unnotified(
             dict(r)
             for r in conn.execute(
                 """
-                SELECT m.id, m.task_slug, m.sender, m.recipient, m.workspace, m.kind,
-                       m.subject, m.created_at, m.notified_at
+                SELECT m.id, m.task_slug, m.sender, m.recipient, m.workspace, m.reply_to_id,
+                       m.kind, m.subject, m.created_at, m.notified_at
                 FROM messages m
                 WHERE m.acked_at IS NULL
                   AND NOT EXISTS (
@@ -1030,7 +1129,8 @@ def hook_peek_unnotified(
         ]
         for m in msgs:
             tpart = f" [task: {m['task_slug']}]" if m["task_slug"] else ""
-            lines.append(f"  - #{m['id']} ({m['kind']}) from {m['sender']}{tpart}: {m['subject']}")
+            rpart = f" [re: #{m['reply_to_id']}]" if m.get("reply_to_id") else ""
+            lines.append(f"  - #{m['id']} ({m['kind']}) from {m['sender']}{tpart}{rpart}: {m['subject']}")
         return "\n".join(lines)
     finally:
         conn.close()

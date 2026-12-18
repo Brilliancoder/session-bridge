@@ -729,3 +729,29 @@ def search_claude_sessions(
             continue
 
     return {"scope": scope, "query": q, "hits": hits}
+
+
+def resolve_claude_target(
+    selector: str,
+    *,
+    home: Optional[Path] = None,
+) -> Optional[Dict[str, Any]]:
+    """Resolve a Claude Code session ID, 6+ char prefix, name, or PID."""
+    clean_sel = (selector or "").strip()
+    if clean_sel.lower().startswith("claude:"):
+        clean_sel = clean_sel.split(":", 1)[1].strip()
+    if not clean_sel or clean_sel.lower() == "claude":
+        return None
+    roots = paths.claude_roots(home)
+    match, _ = _resolve_claude_session(clean_sel, roots, home=home)
+    if not match:
+        return None
+    return {
+        "session_id": str(match.get("session_id") or ""),
+        "name": str(match.get("name") or ""),
+        "cwd": str(match.get("cwd") or ""),
+        "live": bool(match.get("live")),
+        "status": str(match.get("status") or ""),
+        "pid": match.get("pid"),
+        "surface": "claude",
+    }
