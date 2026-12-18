@@ -17,6 +17,7 @@ def _mode(path: Path) -> int:
     return stat.S_IMODE(path.stat().st_mode)
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits required")
 def test_ledger_permissions_0700_0600(tmp_home) -> None:
     data_dir = tmp_home["data_dir"]
     res = ledger.upsert_task(

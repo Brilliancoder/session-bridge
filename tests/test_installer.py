@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 
 from session_bridge import installer
 
@@ -55,7 +56,8 @@ def test_install_doctor_uninstall_all_clients(tmp_home) -> None:
     assert codex_toml.count("[mcp_servers.session-bridge]") == 1
 
     doc = installer.doctor(home=home)
-    assert doc["storage"]["permissions_ok"] is True
+    if os.name == "posix":
+        assert doc["storage"]["permissions_ok"] is True
     for cname in ("claude", "antigravity", "codex", "gemini"):
         assert doc["clients"][cname]["mcp"] is True
         assert doc["clients"][cname]["skill"] is True
