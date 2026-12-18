@@ -29,6 +29,19 @@ VALID_TASK_STATUSES = (
 )
 VALID_BALL_WITH = ("claude", "antigravity", "codex", "gemini", "user", "none")
 KNOWN_ROLES = ("claude", "antigravity", "codex", "gemini")
+
+
+def valid_ball_with() -> Tuple[str, ...]:
+    """Return allowed ``ball_with`` owners plus any comma-separated ``SESSION_BRIDGE_EXTRA_BALL_WITH``."""
+    raw_extra = os.environ.get("SESSION_BRIDGE_EXTRA_BALL_WITH", "")
+    if not raw_extra.strip():
+        return VALID_BALL_WITH
+    out: List[str] = list(VALID_BALL_WITH)
+    for item in raw_extra.split(","):
+        clean = item.strip().lower()
+        if clean and clean not in out:
+            out.append(clean)
+    return tuple(out)
 VALID_MESSAGE_KINDS = (
     "handoff",
     "review_request",
@@ -250,8 +263,9 @@ def upsert_task(
         raise ValueError("slug must be non-empty")
     if status is not None and status not in VALID_TASK_STATUSES:
         raise ValueError(f"status must be one of {VALID_TASK_STATUSES}, got {status!r}")
-    if ball_with is not None and ball_with not in VALID_BALL_WITH:
-        raise ValueError(f"ball_with must be one of {VALID_BALL_WITH}, got {ball_with!r}")
+    allowed_ball = valid_ball_with()
+    if ball_with is not None and ball_with not in allowed_ball:
+        raise ValueError(f"ball_with must be one of {allowed_ball}, got {ball_with!r}")
 
     now = _now_iso()
     conn, base, db_path, ledger_md_path = _connect(data_dir)
@@ -659,8 +673,9 @@ def send_message(
         raise ValueError(f"kind must be one of {VALID_MESSAGE_KINDS}, got {kind!r}")
     if update_task_status is not None and update_task_status not in VALID_TASK_STATUSES:
         raise ValueError(f"update_task_status must be one of {VALID_TASK_STATUSES}")
-    if update_ball_with is not None and update_ball_with not in VALID_BALL_WITH:
-        raise ValueError(f"update_ball_with must be one of {VALID_BALL_WITH}")
+    allowed_ball = valid_ball_with()
+    if update_ball_with is not None and update_ball_with not in allowed_ball:
+        raise ValueError(f"update_ball_with must be one of {allowed_ball}")
 
     now = _now_iso()
     clean_slug = task_slug.strip()

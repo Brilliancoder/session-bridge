@@ -164,7 +164,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_lu.add_argument("slug")
     p_lu.add_argument("--title")
     p_lu.add_argument("--status", choices=list(ledger.VALID_TASK_STATUSES))
-    p_lu.add_argument("--ball-with", choices=list(ledger.VALID_BALL_WITH))
+    p_lu.add_argument("--ball-with", choices=list(ledger.valid_ball_with()))
     p_lu.add_argument("--owner-session")
     p_lu.add_argument("--worktree")
     p_lu.add_argument("--branch")
@@ -189,7 +189,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sm.add_argument("--task", default="")
     p_sm.add_argument("--workspace", default="")
     p_sm.add_argument("--set-status", choices=list(ledger.VALID_TASK_STATUSES))
-    p_sm.add_argument("--set-ball", choices=list(ledger.VALID_BALL_WITH))
+    p_sm.add_argument("--set-ball", choices=list(ledger.valid_ball_with()))
 
     p_in = sub.add_parser("inbox")
     p_in.add_argument("--target", required=True)

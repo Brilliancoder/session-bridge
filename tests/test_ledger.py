@@ -219,3 +219,34 @@ def test_role_prefix_bug_fixed_and_scoping_safe_auto_ack(tmp_home) -> None:
     explicit_ack = ledger.check_inbox("claude", include_broadcasts=True, ack=True, data_dir=data_dir)
     assert len(explicit_ack["acknowledged_ids"]) == 1
     assert ledger.check_inbox("claude", data_dir=data_dir)["messages"] == []
+
+
+def test_extra_ball_with_env_var(tmp_home, monkeypatch) -> None:
+    data_dir = tmp_home["data_dir"]
+    assert "maintainer" not in ledger.valid_ball_with()
+
+    monkeypatch.setenv("SESSION_BRIDGE_EXTRA_BALL_WITH", "maintainer, reviewer, claude")
+    allowed = ledger.valid_ball_with()
+    assert "maintainer" in allowed
+    assert "reviewer" in allowed
+    assert allowed.count("claude") == 1
+
+    upserted = ledger.upsert_task(
+        slug="custom-owner-task",
+        title="Custom owner",
+        status="blocked",
+        ball_with="maintainer",
+        data_dir=data_dir,
+    )
+    assert upserted["task"]["ball_with"] == "maintainer"
+
+    sent = ledger.send_message(
+        recipient="claude:sess1",
+        sender="antigravity:conv1",
+        subject="Needs human",
+        body="Passing ball to reviewer.",
+        task_slug="custom-owner-task",
+        update_ball_with="reviewer",
+        data_dir=data_dir,
+    )
+    assert sent["updated_task"]["ball_with"] == "reviewer"

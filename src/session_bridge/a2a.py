@@ -295,7 +295,7 @@ class A2AService:
         title = str(data.get("title") or subject).strip()
         body = text or json.dumps(data, ensure_ascii=False)
         ball_with = str(data.get("ball_with") or ("antigravity" if target.startswith("antigravity") else "claude"))
-        if ball_with not in ledger.VALID_BALL_WITH:
+        if ball_with not in ledger.valid_ball_with():
             ball_with = "antigravity"
 
         prior_messages = _load_task_messages(task_slug, data_dir=self.data_dir)

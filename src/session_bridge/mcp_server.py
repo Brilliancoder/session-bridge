@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import sys
 from pathlib import Path
@@ -654,6 +655,18 @@ def dispatch_tool(
     raise ValueError(f"Unknown tool: {name}")
 
 
+def _tools_for_list() -> List[Dict[str, Any]]:
+    ball_choices = list(ledger.valid_ball_with())
+    tools = copy.deepcopy(TOOLS)
+    for t in tools:
+        props = (t.get("inputSchema") or {}).get("properties") or {}
+        if "ball_with" in props:
+            props["ball_with"]["enum"] = ball_choices
+        if "update_ball_with" in props:
+            props["update_ball_with"]["enum"] = ball_choices
+    return tools
+
+
 def _write_mcp_message(stdout: BinaryIO, msg: Dict[str, Any], use_content_length: bool = False) -> None:
     payload = json.dumps(msg, ensure_ascii=False).encode("utf-8")
     if use_content_length:
@@ -719,7 +732,7 @@ def run_mcp_server(
             elif method == "ping":
                 result = {}
             elif method == "tools/list":
-                result = {"tools": TOOLS}
+                result = {"tools": _tools_for_list()}
             elif method == "tools/call":
                 tname = params.get("name", "")
                 targs = params.get("arguments") or {}

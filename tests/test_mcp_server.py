@@ -230,3 +230,15 @@ def test_mcp_outbound_a2a_tools(tmp_home, monkeypatch) -> None:
     assert disc["name"] == "session-bridge"
     assert sent["mirrored_task"]["slug"] == "mcp-a2a-1"
     assert got["state"] == "working"
+
+
+def test_mcp_tools_list_reflects_extra_ball_with(tmp_home, monkeypatch) -> None:
+    monkeypatch.setenv("SESSION_BRIDGE_EXTRA_BALL_WITH", "maintainer")
+    resps = _run_stdio(
+        [{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}],
+        home=tmp_home["home"],
+        data_dir=tmp_home["data_dir"],
+    )
+    by_name = {t["name"]: t for t in resps[0]["result"]["tools"]}
+    assert "maintainer" in by_name["ledger_upsert_task"]["inputSchema"]["properties"]["ball_with"]["enum"]
+    assert "maintainer" in by_name["bridge_send_message"]["inputSchema"]["properties"]["update_ball_with"]["enum"]
