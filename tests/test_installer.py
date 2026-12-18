@@ -43,9 +43,11 @@ def test_install_doctor_uninstall_all_clients(tmp_home) -> None:
 
     claude_settings = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))
     assert claude_settings["effortLevel"] == "high"
-    # Existing hook preserved + exactly one session-bridge hook added per event
+    # Existing hook preserved + exactly one session-bridge hook added per event (fail-open)
     assert len(claude_settings["hooks"]["SessionStart"]) == 2
     assert len(claude_settings["hooks"]["UserPromptSubmit"]) == 1
+    sb_hook_cmd = claude_settings["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+    assert sb_hook_cmd.endswith("|| true")
 
     codex_toml = (home / ".codex" / "config.toml").read_text(encoding="utf-8")
     assert "# Existing comment" in codex_toml

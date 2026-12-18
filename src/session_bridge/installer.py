@@ -321,7 +321,7 @@ def _has_codex_mcp_toml(text: str) -> bool:
 
 def _install_claude(home: Path, cmd_info: Dict[str, Any], dry_run: bool) -> Dict[str, Any]:
     r = paths.claude_roots(home)
-    hook_cmd = f"{cmd_info['hook_prefix']} hook claude"
+    hook_cmd = f"{cmd_info['hook_prefix']} hook claude 2>/dev/null || true"
 
     mcp_data = _read_json(r["mcp_config"])
     mcp_servers = mcp_data.setdefault("mcpServers", {})
@@ -359,7 +359,7 @@ def _install_claude(home: Path, cmd_info: Dict[str, Any], dry_run: bool) -> Dict
 
 def _install_antigravity(home: Path, cmd_info: Dict[str, Any], dry_run: bool) -> Dict[str, Any]:
     r = paths.antigravity_config_roots(home)
-    hook_cmd = f"{cmd_info['hook_prefix']} hook antigravity"
+    hook_cmd = f"{cmd_info['hook_prefix']} hook antigravity 2>/dev/null || printf '{{}}\\n'"
 
     mcp_data = _read_json(r["mcp_config"])
     mcp_servers = mcp_data.setdefault("mcpServers", {})
@@ -411,7 +411,7 @@ def _install_codex(home: Path, cmd_info: Dict[str, Any], dry_run: bool) -> Dict[
 
 def _install_gemini(home: Path, cmd_info: Dict[str, Any], dry_run: bool) -> Dict[str, Any]:
     r = paths.gemini_roots(home)
-    hook_cmd = f"{cmd_info['hook_prefix']} hook gemini"
+    hook_cmd = f"{cmd_info['hook_prefix']} hook gemini 2>/dev/null || printf '{{}}\\n'"
 
     settings_data = _read_json(r["settings_file"])
     mcp_servers = settings_data.setdefault("mcpServers", {})
