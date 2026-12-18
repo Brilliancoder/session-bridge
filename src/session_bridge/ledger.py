@@ -391,6 +391,69 @@ def list_tasks(
         conn.close()
 
 
+def bridge_status(data_dir: Optional[Path] = None) -> Dict[str, Any]:
+    """Return a read-only dashboard snapshot of active tasks, grouped unread mail, and live watchers."""
+    _, db_path, ledger_md_path = _resolve_storage(data_dir)
+    if not db_path.is_file():
+        return {
+            "active_tasks": [],
+            "unread_messages": {
+                "total": 0,
+                "direct": [],
+                "workspace_scoped": [],
+                "unscoped_broadcasts": [],
+            },
+            "watchers": [],
+            "dispatchers": [],
+            "ledger_markdown": str(ledger_md_path),
+        }
+    conn, base, db_path, _ = _connect(data_dir)
+    try:
+        active_tasks = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT slug, title, status, ball_with, worktree, branch, updated_at "
+                "FROM tasks WHERE status != 'done' ORDER BY updated_at DESC"
+            ).fetchall()
+        ]
+        unread_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT id, task_slug, sender, recipient, workspace, reply_to_id, kind, subject, created_at "
+                "FROM messages WHERE acked_at IS NULL ORDER BY id ASC"
+            ).fetchall()
+        ]
+        direct: List[Dict[str, Any]] = []
+        workspace_scoped: List[Dict[str, Any]] = []
+        unscoped_broadcasts: List[Dict[str, Any]] = []
+        for m in unread_rows:
+            _, rec_sid = _split_recipient(str(m.get("recipient") or ""))
+            if rec_sid:
+                direct.append(m)
+            elif str(m.get("workspace") or "").strip():
+                workspace_scoped.append(m)
+            else:
+                unscoped_broadcasts.append(m)
+
+        live_rows = _prune_and_fetch_watchers(conn, base, db_path)
+        watchers = [r for r in live_rows if (r.get("kind") or "inbox") == "inbox"]
+        dispatchers = [r for r in live_rows if (r.get("kind") or "inbox") == "dispatcher"]
+        return {
+            "active_tasks": active_tasks,
+            "unread_messages": {
+                "total": len(unread_rows),
+                "direct": direct,
+                "workspace_scoped": workspace_scoped,
+                "unscoped_broadcasts": unscoped_broadcasts,
+            },
+            "watchers": watchers,
+            "dispatchers": dispatchers,
+            "ledger_markdown": str(ledger_md_path),
+        }
+    finally:
+        conn.close()
+
+
 def _split_recipient(raw: str) -> Tuple[str, str]:
     """Split a recipient/target into ``(role, session_id)``.
 

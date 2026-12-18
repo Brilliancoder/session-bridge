@@ -71,3 +71,15 @@ def test_empty_ledger(tmp_home, monkeypatch, capsys, command):
         assert report["tasks"] == []
         assert report["unread_messages_total"] == 0
         assert Path(report["ledger_markdown"]) == tmp_home["data_dir"] / "LEDGER.md"
+
+
+def test_cli_status_text_and_json(tmp_home, capsys):
+    assert cli.main(["status", "--json"]) == 0
+    empty_json = json.loads(capsys.readouterr().out)
+    assert empty_json["active_tasks"] == []
+    assert empty_json["unread_messages"]["total"] == 0
+
+    assert cli.main(["status"]) == 0
+    text_out = capsys.readouterr().out
+    assert "Active tasks (0):" in text_out
+    assert "Unread messages (0):" in text_out

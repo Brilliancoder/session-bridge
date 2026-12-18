@@ -109,6 +109,7 @@ session-bridge list-gemini
 # Shared ledger, mailbox & wakeup
 session-bridge ledger-upsert my-task --title "Refactor auth" --status needs_review --ball-with claude
 session-bridge ledger-list
+session-bridge status
 session-bridge send --to claude --from antigravity:abc12345 --workspace /path/to/repo --kind review_request --task my-task --subject "Ready for review" --body "See branch feat/auth"
 session-bridge send --reply-to 1 --from claude:def67890 --body "LGTM, approved!"
 session-bridge wake --target antigravity --mode auto --reply-to claude

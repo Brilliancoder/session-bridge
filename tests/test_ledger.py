@@ -352,3 +352,27 @@ def test_legacy_db_migration_before_reply_to_index(tmp_home) -> None:
     reply = ledger.send_message(reply_to_id=1, sender="claude:old2", body="Migrated reply", data_dir=data_dir)
     assert reply["reply_to_id"] == 1
     assert reply["recipient"] == "antigravity:old1"
+
+
+def test_bridge_status_groups_tasks_and_unread_scopes(tmp_home) -> None:
+    data_dir = tmp_home["data_dir"]
+    empty = ledger.bridge_status(data_dir=data_dir)
+    assert empty["active_tasks"] == []
+    assert empty["unread_messages"]["total"] == 0
+    assert not (data_dir / "bridge.db").exists()
+
+    repo = tmp_home["tmp_path"] / "repo-status"
+    (repo / ".git").mkdir(parents=True)
+    ledger.upsert_task(slug="active-t", title="Open", status="in_progress", ball_with="claude", data_dir=data_dir)
+    ledger.upsert_task(slug="done-t", title="Done", status="done", ball_with="none", data_dir=data_dir)
+
+    ledger.send_message(recipient="claude:sess-1", sender="antigravity:c1", subject="Direct", body="d", data_dir=data_dir)
+    ledger.send_message(recipient="claude", sender="antigravity:c1", subject="Repo scoped", body="w", workspace=str(repo), data_dir=data_dir)
+    ledger.send_message(recipient="claude", sender="antigravity:c1", subject="Broadcast", body="b", data_dir=data_dir)
+
+    st = ledger.bridge_status(data_dir=data_dir)
+    assert [t["slug"] for t in st["active_tasks"]] == ["active-t"]
+    assert st["unread_messages"]["total"] == 3
+    assert [m["subject"] for m in st["unread_messages"]["direct"]] == ["Direct"]
+    assert [m["subject"] for m in st["unread_messages"]["workspace_scoped"]] == ["Repo scoped"]
+    assert [m["subject"] for m in st["unread_messages"]["unscoped_broadcasts"]] == ["Broadcast"]

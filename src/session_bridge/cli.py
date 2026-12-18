@@ -56,6 +56,51 @@ def _print_uninstall_summary(res: Dict[str, Any]) -> None:
         print(f"Preserved data dir: {res['data_dir']} (use --purge-data to delete)")
 
 
+def _print_message_group(label: str, msgs: List[Dict[str, Any]]) -> None:
+    if not msgs:
+        return
+    print(f"  {label} ({len(msgs)}):")
+    for m in msgs:
+        tpart = f" [task: {m['task_slug']}]" if m.get("task_slug") else ""
+        wpart = f" [ws: {Path(m['workspace']).name or m['workspace']}]" if m.get("workspace") else ""
+        print(f"    - #{m['id']} [{m['kind']}] {m['sender']} -> {m['recipient']}{tpart}{wpart}: {m['subject']}")
+
+
+def _print_status_summary(res: Dict[str, Any]) -> None:
+    tasks = res["active_tasks"]
+    unread = res["unread_messages"]
+    watchers = res["watchers"]
+    dispatchers = res["dispatchers"]
+
+    print(f"session-bridge status | ledger={res['ledger_markdown']}")
+    print(f"Active tasks ({len(tasks)}):")
+    if not tasks:
+        print("  (none)")
+    else:
+        for t in tasks:
+            extras = [p for p in (t.get("branch") or "", t.get("worktree") or "") if p]
+            extra_str = f" ({', '.join(extras)})" if extras else ""
+            print(f"  - {t['slug']} [{t['status']}] ball_with={t['ball_with']}{extra_str}")
+
+    print(f"Unread messages ({unread['total']}):")
+    if unread["total"] == 0:
+        print("  (inbox clear)")
+    else:
+        _print_message_group("Direct", unread["direct"])
+        _print_message_group("Workspace-scoped", unread["workspace_scoped"])
+        _print_message_group("Unscoped broadcasts", unread["unscoped_broadcasts"])
+
+    print(f"Live watchers ({len(watchers)}) | In-App dispatchers ({len(dispatchers)}):")
+    for w in watchers:
+        sp = f":{w['session_prefix'][:8]}" if w.get("session_prefix") else ""
+        ws = f" ws={Path(w['workspace']).name}" if w.get("workspace") else ""
+        print(f"  - watcher pid={w['pid']} target={w['target']}{sp}{ws}")
+    for d in dispatchers:
+        print(f"  - dispatcher pid={d['pid']} target={d['target']}")
+    if not watchers and not dispatchers:
+        print("  (none)")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="session-bridge",
@@ -213,6 +258,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_wi.add_argument("--ack", action="store_true")
 
     sub.add_parser("watchers", help="List currently live wait-inbox and dispatcher watcher PIDs.")
+
+    p_st = sub.add_parser("status", help="Show active tasks, grouped unread messages, and live watchers.")
+    p_st.add_argument("--json", action="store_true", help="Output JSON.")
 
     p_wk = sub.add_parser("wake", help="Wake an Antigravity or Claude Code peer (auto, resume, spawn, or dispatch).")
     p_wk.add_argument("--target", default="antigravity")
@@ -417,6 +465,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
     elif ns.cmd == "watchers":
         print(json.dumps({"watchers": ledger.list_watchers()}, indent=2))
+    elif ns.cmd == "status":
+        st = ledger.bridge_status()
+        if ns.json:
+            print(json.dumps(st, indent=2))
+        else:
+            _print_status_summary(st)
     elif ns.cmd == "wake":
         res = wake.wake_peer(
             target=ns.target,
