@@ -40,18 +40,11 @@ def iso_to_epoch(iso_str: str) -> float:
         return 0.0
 
 
+from .. import paths
+
+
 def pid_alive(pid: Optional[int]) -> bool:
-    if not pid or not isinstance(pid, int):
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except Exception:
-        return False
+    return paths.pid_alive(pid)
 
 
 def truncate(text: str, limit: int) -> str:

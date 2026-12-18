@@ -126,17 +126,7 @@ def _now_iso() -> str:
 
 
 def _pid_alive(pid: Optional[int]) -> bool:
-    if not pid:
-        return False
-    try:
-        os.kill(int(pid), 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except Exception:
-        return False
+    return paths.pid_alive(pid)
 
 
 def _connect(data_dir: Optional[Path] = None) -> Tuple[sqlite3.Connection, Path, Path, Path]:
