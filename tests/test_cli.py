@@ -83,3 +83,34 @@ def test_cli_status_text_and_json(tmp_home, capsys):
     text_out = capsys.readouterr().out
     assert "Active tasks (0):" in text_out
     assert "Unread messages (0):" in text_out
+
+
+def test_cli_ack_messages(tmp_home, capsys):
+    from session_bridge import ledger
+
+    data_dir = tmp_home["data_dir"]
+    m1 = ledger.send_message(
+        recipient="claude",
+        sender="antigravity:a1",
+        subject="First",
+        body="Body 1",
+        data_dir=data_dir,
+    )
+    m2 = ledger.send_message(
+        recipient="claude",
+        sender="antigravity:a1",
+        subject="Second",
+        body="Body 2",
+        data_dir=data_dir,
+    )
+
+    assert cli.main(["ack", str(m1["message_id"]), "--by", "cli:test"]) == 0
+    acked = json.loads(capsys.readouterr().out)
+    assert acked["acknowledged_ids"] == [m1["message_id"]]
+
+    # Verify m1 is acknowledged with acked_by="cli:test" and m2 remains unread.
+    all_msgs = ledger.check_inbox("claude", unread_only=False, ack=False, data_dir=data_dir)["messages"]
+    by_id = {m["id"]: m for m in all_msgs}
+    assert by_id[m1["message_id"]]["acked_by"] == "cli:test"
+    assert by_id[m1["message_id"]]["acked_at"] is not None
+    assert by_id[m2["message_id"]]["acked_at"] is None

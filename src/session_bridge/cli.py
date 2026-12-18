@@ -257,6 +257,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_wi.add_argument("--standby", action="store_true", help="Wait up to 4 hours (14400s) for standby replies.")
     p_wi.add_argument("--ack", action="store_true")
 
+    p_ack = sub.add_parser("ack", help="Acknowledge one or more message IDs.")
+    p_ack.add_argument("ids", nargs="+", type=int, help="Message ID(s) to acknowledge.")
+    p_ack.add_argument("--by", dest="acked_by", default="cli", help="Identifier recorded in acked_by.")
+
     sub.add_parser("watchers", help="List currently live wait-inbox and dispatcher watcher PIDs.")
 
     p_st = sub.add_parser("status", help="Show active tasks, grouped unread messages, and live watchers.")
@@ -463,6 +467,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 indent=2,
             )
         )
+    elif ns.cmd == "ack":
+        print(json.dumps(ledger.ack_messages(ns.ids, acked_by=ns.acked_by), indent=2))
     elif ns.cmd == "watchers":
         print(json.dumps({"watchers": ledger.list_watchers()}, indent=2))
     elif ns.cmd == "status":

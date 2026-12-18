@@ -116,6 +116,7 @@ session-bridge wake --target antigravity --mode auto --reply-to claude
 session-bridge wake --target claude:def67890 --mode auto --reply-to antigravity
 session-bridge agy-dispatcher --timeout 14400
 session-bridge inbox --target claude --workspace /path/to/repo
+session-bridge ack 1 2 --by claude:def67890
 session-bridge watchers
 ```
 
