@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any, BinaryIO, Dict, Optional
 
-from . import __version__, a2a, ledger, wake
+from . import __version__, a2a, ledger, quota, wake
 from .adapters import antigravity, claude, codex, gemini
 
 TOOLS = [
@@ -333,31 +333,93 @@ TOOLS = [
     {
         "name": "bridge_wake_peer",
         "description": (
-            "Wake an Antigravity or Claude Code peer safely according to its surface: 'resume' for CLI/idle sessions "
-            "(`agy --conversation` on Antigravity CLI threads or `claude --resume` on idle Claude Code sessions), "
-            "'dispatch' when an in-App agy-dispatcher is running (Antigravity only), or 'spawn' for a fresh headless "
-            "`agy --print` / `claude --print` responder (supports blind=true for independent blind analysis)."
+            "Wake a coding CLI peer ('claude', 'antigravity', 'codex', 'gemini', or 'auto' for quota-aware routing) "
+            "safely according to its surface: 'resume' for CLI/idle sessions, 'dispatch' when an in-App "
+            "agy-dispatcher is running (Antigravity only), or 'spawn' for a fresh headless turn (supports blind=true "
+            "and automatic rate-limit failover across eligible CLIs)."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "target": {"type": "string", "description": "Peer role/ID/prefix: 'antigravity[:id]', 'claude[:id]', or conversation/session ID.", "default": "antigravity"},
+                "target": {"type": "string", "description": "Peer role/ID/prefix ('antigravity[:id]', 'claude[:id]', 'codex[:id]', 'gemini[:id]'), session ID, or 'auto'.", "default": "antigravity"},
                 "mode": {
                     "type": "string",
                     "enum": list(wake.VALID_WAKE_MODES),
-                    "description": "auto (default), resume (CLI/idle Claude session), spawn (fresh headless --print turn), or dispatch (in-App agy-dispatcher).",
+                    "description": "auto (default), resume (CLI/idle session), spawn (fresh headless turn), or dispatch (in-App agy-dispatcher).",
                     "default": "auto",
                 },
-                "reply_to": {"type": "string", "description": "Recipient to reply to (defaults to 'claude' for Antigravity, 'antigravity' for Claude).", "default": ""},
+                "routing_policy": {
+                    "type": "string",
+                    "enum": list(quota.VALID_ROUTING_POLICIES),
+                    "description": "Routing policy for target='auto' or failover ('most_headroom', 'burn_expiring', 'priority').",
+                    "default": "most_headroom",
+                },
+                "failover": {"type": "boolean", "description": "If true, automatically fail over to the next eligible CLI when rate-limited.", "default": False},
+                "exclude": {"type": "array", "items": {"type": "string"}, "description": "Optional agent names to exclude from auto-routing/failover."},
+                "reply_to": {"type": "string", "description": "Recipient to reply to (defaults to 'claude' for non-Claude peers, 'antigravity' for Claude).", "default": ""},
                 "prompt": {"type": "string", "description": "Optional explicit focus prompt."},
                 "blind": {"type": "boolean", "description": "If true, instruct responder NOT to read prior conclusions from target session.", "default": False},
                 "model": {"type": "string", "description": "Optional model override."},
-                "workspace": {"type": "string", "description": "Optional workspace path to pass via --add-dir (and cwd for Claude Code)."},
+                "workspace": {"type": "string", "description": "Optional workspace path to pass via --add-dir / -C / --include-directories (and cwd)."},
                 "task_slug": {"type": "string", "description": "Optional linked ledger task slug."},
                 "title": {"type": "string", "description": "Optional title when dispatching a new App conversation."},
                 "timeout_seconds": {"type": "integer", "description": "Execution timeout in seconds (default 300).", "default": 300},
                 "background": {"type": "boolean", "description": "Run headless spawn/resume in background and return PID immediately.", "default": False},
                 "dry_run": {"type": "boolean", "description": "Return resolved mode and command without executing.", "default": False},
+            },
+        },
+    },
+    {
+        "name": "bridge_get_budgets",
+        "description": (
+            "Read unified quota/rate-limit telemetry across Claude Code, Antigravity, Codex CLI, and Gemini CLI, "
+            "merged with any reported cooldowns stored in bridge.db."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "agents": {"type": "array", "items": {"type": "string"}, "description": "Optional subset of agents to inspect."},
+                "include_live_cli": {"type": "boolean", "description": "Run live CLI usage probes such as `agy usage --json` (default true).", "default": True},
+                "model": {"type": "string", "description": "Optional model name to select matching Antigravity quota group.", "default": ""},
+            },
+        },
+    },
+    {
+        "name": "bridge_report_limit",
+        "description": (
+            "Record a hit rate limit, cooldown reset time, or remaining quota percentage for an agent in bridge.db "
+            "(or clear a stored cooldown with clear=true) so all peers route around it immediately."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "agent": {"type": "string", "enum": list(quota.SUPPORTED_AGENTS), "description": "Agent name."},
+                "reset_in_seconds": {"type": "number", "description": "Optional seconds until quota resets."},
+                "resets_at": {"type": "string", "description": "Optional ISO-8601 or UTC epoch reset timestamp."},
+                "error_text": {"type": "string", "description": "Optional raw limit/429 message to parse reset time from.", "default": ""},
+                "window_left_pct": {"type": "number", "description": "Optional remaining 5h/daily quota percent (0-100)."},
+                "weekly_left_pct": {"type": "number", "description": "Optional remaining weekly quota percent (0-100)."},
+                "note": {"type": "string", "description": "Optional human-readable note.", "default": ""},
+                "clear": {"type": "boolean", "description": "Clear stored quota/cooldown row for this agent.", "default": False},
+            },
+            "required": ["agent"],
+        },
+    },
+    {
+        "name": "bridge_route_task",
+        "description": (
+            "Rank eligible installed coding CLIs under a routing policy ('most_headroom', 'burn_expiring', "
+            "or 'priority') using current quota telemetry and stored cooldowns."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "policy": {"type": "string", "enum": list(quota.VALID_ROUTING_POLICIES), "default": "most_headroom"},
+                "exclude": {"type": "array", "items": {"type": "string"}, "description": "Optional agent names to exclude."},
+                "candidates": {"type": "array", "items": {"type": "string"}, "description": "Optional candidate subset."},
+                "priority_order": {"type": "array", "items": {"type": "string"}, "description": "Optional explicit priority order."},
+                "min_headroom_pct": {"type": "number", "description": "Optional minimum preferred remaining percent."},
+                "include_live_cli": {"type": "boolean", "description": "Run live CLI usage probes (default true).", "default": True},
             },
         },
     },
@@ -615,6 +677,47 @@ def dispatch_tool(
             timeout_seconds=int(args.get("timeout_seconds", 300)),
             dry_run=bool(args.get("dry_run", False)),
             background=bool(args.get("background", False)),
+            routing_policy=str(args.get("routing_policy", "most_headroom")),
+            failover=bool(args.get("failover", False)),
+            exclude=list(args.get("exclude") or []),
+            home=home,
+            data_dir=data_dir,
+        )
+        return json.dumps(res, indent=2, ensure_ascii=False)
+    if name == "bridge_get_budgets":
+        res = quota.get_agent_budgets(
+            agents=list(args["agents"]) if args.get("agents") else None,
+            home=home,
+            data_dir=data_dir,
+            include_live_cli=bool(args.get("include_live_cli", True)),
+            model=str(args.get("model", "")),
+        )
+        return json.dumps(res, indent=2, ensure_ascii=False)
+    if name == "bridge_report_limit":
+        raw_reset_in = args.get("reset_in_seconds")
+        raw_win = args.get("window_left_pct")
+        raw_week = args.get("weekly_left_pct")
+        res = quota.report_agent_limit(
+            agent=str(args["agent"]),
+            reset_in_seconds=float(raw_reset_in) if raw_reset_in is not None else None,
+            resets_at=str(args["resets_at"]) if args.get("resets_at") is not None else None,
+            error_text=str(args.get("error_text", "")),
+            window_left_pct=float(raw_win) if raw_win is not None else None,
+            weekly_left_pct=float(raw_week) if raw_week is not None else None,
+            note=str(args.get("note", "")),
+            clear=bool(args.get("clear", False)),
+            data_dir=data_dir,
+        )
+        return json.dumps(res, indent=2, ensure_ascii=False)
+    if name == "bridge_route_task":
+        raw_min = args.get("min_headroom_pct")
+        res = quota.select_best_agent(
+            policy=str(args.get("policy", "most_headroom")),
+            exclude=list(args.get("exclude") or []),
+            candidates=list(args["candidates"]) if args.get("candidates") else None,
+            priority_order=list(args["priority_order"]) if args.get("priority_order") else None,
+            min_headroom_pct=float(raw_min) if raw_min is not None else None,
+            include_live_cli=bool(args.get("include_live_cli", True)),
             home=home,
             data_dir=data_dir,
         )

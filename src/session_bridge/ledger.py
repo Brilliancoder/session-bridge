@@ -10,6 +10,7 @@ Python 3.9+ stdlib only.
 from __future__ import annotations
 
 import datetime
+import math
 import os
 import signal
 import sqlite3
@@ -29,6 +30,7 @@ VALID_TASK_STATUSES = (
 )
 VALID_BALL_WITH = ("claude", "antigravity", "codex", "gemini", "user", "none")
 KNOWN_ROLES = ("claude", "antigravity", "codex", "gemini")
+VALID_QUOTA_STATUSES = ("available", "low", "rate_limited", "unknown")
 
 
 def valid_ball_with() -> Tuple[str, ...]:
@@ -112,6 +114,18 @@ CREATE TABLE IF NOT EXISTS watchers (
     pid INTEGER NOT NULL,
     started_at TEXT NOT NULL,
     expires_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS agent_quotas (
+    agent TEXT PRIMARY KEY,
+    status TEXT NOT NULL DEFAULT 'unknown',
+    window_left_pct REAL,
+    weekly_left_pct REAL,
+    resets_at REAL,
+    blocked_until REAL,
+    source TEXT NOT NULL DEFAULT 'manual',
+    note TEXT NOT NULL DEFAULT '',
+    updated_at REAL NOT NULL
 );
 """
 
@@ -381,6 +395,128 @@ def list_tasks(
         conn.close()
 
 
+def record_agent_quota(
+    agent: str,
+    *,
+    status: str = "unknown",
+    window_left_pct: Optional[float] = None,
+    weekly_left_pct: Optional[float] = None,
+    resets_at: Optional[float] = None,
+    blocked_until: Optional[float] = None,
+    source: str = "manual",
+    note: str = "",
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Persist or update quota/cooldown telemetry for one coding CLI agent."""
+    clean_agent = (agent or "").strip().lower()
+    if clean_agent not in KNOWN_ROLES:
+        raise ValueError(f"agent must be one of {KNOWN_ROLES}, got {agent!r}")
+    clean_status = (status or "unknown").strip().lower()
+    if clean_status not in VALID_QUOTA_STATUSES:
+        raise ValueError(f"status must be one of {VALID_QUOTA_STATUSES}, got {status!r}")
+
+    def _validate_pct(name: str, val: Optional[float]) -> Optional[float]:
+        if val is None:
+            return None
+        fval = float(val)
+        if not math.isfinite(fval) or fval < 0.0 or fval > 100.0:
+            raise ValueError(f"{name} must be finite and between 0 and 100, got {val!r}")
+        return fval
+
+    def _validate_epoch(name: str, val: Optional[float]) -> Optional[float]:
+        if val is None:
+            return None
+        fval = float(val)
+        if not math.isfinite(fval):
+            raise ValueError(f"{name} must be finite, got {val!r}")
+        return fval
+
+    clean_win = _validate_pct("window_left_pct", window_left_pct)
+    clean_week = _validate_pct("weekly_left_pct", weekly_left_pct)
+    clean_reset = _validate_epoch("resets_at", resets_at)
+    clean_blocked = _validate_epoch("blocked_until", blocked_until)
+    clean_source = (source or "manual").strip() or "manual"
+    clean_note = (note or "").strip()[:500]
+    now = time.time()
+
+    conn, base, db_path, _ = _connect(data_dir)
+    try:
+        conn.execute(
+            """
+            INSERT INTO agent_quotas (
+                agent, status, window_left_pct, weekly_left_pct,
+                resets_at, blocked_until, source, note, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(agent) DO UPDATE SET
+                status = excluded.status,
+                window_left_pct = excluded.window_left_pct,
+                weekly_left_pct = excluded.weekly_left_pct,
+                resets_at = excluded.resets_at,
+                blocked_until = excluded.blocked_until,
+                source = excluded.source,
+                note = excluded.note,
+                updated_at = excluded.updated_at
+            """,
+            (
+                clean_agent,
+                clean_status,
+                clean_win,
+                clean_week,
+                clean_reset,
+                clean_blocked,
+                clean_source,
+                clean_note,
+                now,
+            ),
+        )
+        _commit_and_secure(conn, base, db_path)
+        row = conn.execute("SELECT * FROM agent_quotas WHERE agent = ?", (clean_agent,)).fetchone()
+        return dict(row) if row else {
+            "agent": clean_agent,
+            "status": clean_status,
+            "window_left_pct": clean_win,
+            "weekly_left_pct": clean_week,
+            "resets_at": clean_reset,
+            "blocked_until": clean_blocked,
+            "source": clean_source,
+            "note": clean_note,
+            "updated_at": now,
+        }
+    finally:
+        conn.close()
+
+
+def get_stored_agent_quotas(*, data_dir: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
+    """Read stored agent quota/cooldown rows without creating bridge.db if absent."""
+    _, db_path, _ = _resolve_storage(data_dir)
+    if not db_path.is_file():
+        return {}
+    conn, _, _, _ = _connect(data_dir)
+    try:
+        rows = conn.execute("SELECT * FROM agent_quotas ORDER BY agent ASC").fetchall()
+        return {str(r["agent"]): dict(r) for r in rows}
+    finally:
+        conn.close()
+
+
+def clear_agent_quota(agent: str, *, data_dir: Optional[Path] = None) -> Dict[str, Any]:
+    """Delete any stored quota/cooldown row for ``agent``."""
+    clean_agent = (agent or "").strip().lower()
+    if clean_agent not in KNOWN_ROLES:
+        raise ValueError(f"agent must be one of {KNOWN_ROLES}, got {agent!r}")
+    _, db_path, _ = _resolve_storage(data_dir)
+    if not db_path.is_file():
+        return {"agent": clean_agent, "cleared": False}
+    conn, base, db_path, _ = _connect(data_dir)
+    try:
+        cur = conn.execute("DELETE FROM agent_quotas WHERE agent = ?", (clean_agent,))
+        _commit_and_secure(conn, base, db_path)
+        return {"agent": clean_agent, "cleared": cur.rowcount > 0}
+    finally:
+        conn.close()
+
+
 def bridge_status(data_dir: Optional[Path] = None) -> Dict[str, Any]:
     """Return a read-only dashboard snapshot of active tasks, grouped unread mail, and live watchers."""
     _, db_path, ledger_md_path = _resolve_storage(data_dir)
@@ -395,6 +531,7 @@ def bridge_status(data_dir: Optional[Path] = None) -> Dict[str, Any]:
             },
             "watchers": [],
             "dispatchers": [],
+            "agent_quotas": {},
             "ledger_markdown": str(ledger_md_path),
         }
     conn, base, db_path, _ = _connect(data_dir)
@@ -428,6 +565,8 @@ def bridge_status(data_dir: Optional[Path] = None) -> Dict[str, Any]:
         live_rows = _prune_and_fetch_watchers(conn, base, db_path)
         watchers = [r for r in live_rows if (r.get("kind") or "inbox") == "inbox"]
         dispatchers = [r for r in live_rows if (r.get("kind") or "inbox") == "dispatcher"]
+        quota_rows = conn.execute("SELECT * FROM agent_quotas ORDER BY agent ASC").fetchall()
+        agent_quotas = {str(r["agent"]): dict(r) for r in quota_rows}
         return {
             "active_tasks": active_tasks,
             "unread_messages": {
@@ -438,6 +577,7 @@ def bridge_status(data_dir: Optional[Path] = None) -> Dict[str, Any]:
             },
             "watchers": watchers,
             "dispatchers": dispatchers,
+            "agent_quotas": agent_quotas,
             "ledger_markdown": str(ledger_md_path),
         }
     finally:
@@ -882,6 +1022,42 @@ def send_message(
                 elif rec_role == "claude":
                     target_surface = "claude"
 
+            codex_meta = None
+            gemini_meta = None
+            if not target_surface and (
+                rec_role == "codex"
+                or (not rec_role and rec != "antigravity-dispatcher" and len(resolved_id) >= 6)
+            ):
+                if rec_sid or not rec_role:
+                    try:
+                        from .adapters import codex as codex_adapter
+
+                        codex_meta = codex_adapter.resolve_codex_target(resolved_id, home=home)
+                    except Exception:
+                        codex_meta = None
+                if codex_meta:
+                    resolved_id = str(codex_meta.get("session_id") or resolved_id)
+                    target_surface = "codex"
+                elif rec_role == "codex":
+                    target_surface = "codex"
+
+            if not target_surface and (
+                rec_role == "gemini"
+                or (not rec_role and rec != "antigravity-dispatcher" and len(resolved_id) >= 6)
+            ):
+                if rec_sid or not rec_role:
+                    try:
+                        from .adapters import gemini as gemini_adapter
+
+                        gemini_meta = gemini_adapter.resolve_gemini_target(resolved_id, home=home)
+                    except Exception:
+                        gemini_meta = None
+                if gemini_meta:
+                    resolved_id = str(gemini_meta.get("session_id") or resolved_id)
+                    target_surface = "gemini"
+                elif rec_role == "gemini":
+                    target_surface = "gemini"
+
             wake_options: List[str] = []
             if target_surface == "cli":
                 wake_options.append(
@@ -909,6 +1085,24 @@ def send_message(
                 )
                 wake_options.append(
                     "Ask the user to prompt the target Claude Code session to check inbox"
+                )
+            elif target_surface == "codex":
+                if codex_meta:
+                    wake_options.append(
+                        f"session-bridge wake --target codex:{resolved_id} --mode resume"
+                    )
+                spawn_target = f"codex:{resolved_id}" if codex_meta else "codex"
+                wake_options.append(
+                    f"session-bridge wake --target {spawn_target} --mode spawn (fresh headless codex exec turn)"
+                )
+            elif target_surface == "gemini":
+                if gemini_meta:
+                    wake_options.append(
+                        f"session-bridge wake --target gemini:{resolved_id} --mode resume"
+                    )
+                spawn_target = f"gemini:{resolved_id}" if gemini_meta else "gemini"
+                wake_options.append(
+                    f"session-bridge wake --target {spawn_target} --mode spawn (fresh headless gemini --prompt turn)"
                 )
 
             res["target_surface"] = target_surface

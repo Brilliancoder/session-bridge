@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from . import __version__, a2a, dispatcher, hook, installer, ledger, mcp_server, wake
+from . import __version__, a2a, dispatcher, hook, installer, ledger, mcp_server, quota, wake
 from .adapters import antigravity, claude, codex, gemini
 
 
@@ -99,6 +99,56 @@ def _print_status_summary(res: Dict[str, Any]) -> None:
         print(f"  - dispatcher pid={d['pid']} target={d['target']}")
     if not watchers and not dispatchers:
         print("  (none)")
+
+    stored_quotas = res.get("agent_quotas") or {}
+    if stored_quotas:
+        print(f"Stored agent quotas / cooldowns ({len(stored_quotas)}):")
+        for name, qinfo in stored_quotas.items():
+            parts = [f"status={qinfo.get('status', 'unknown')}"]
+            if qinfo.get("window_left_pct") is not None:
+                parts.append(f"5h={float(qinfo['window_left_pct']):.0f}%")
+            if qinfo.get("weekly_left_pct") is not None:
+                parts.append(f"week={float(qinfo['weekly_left_pct']):.0f}%")
+            if qinfo.get("blocked_until") is not None:
+                iso_b = quota._iso_utc(qinfo["blocked_until"])
+                if iso_b:
+                    parts.append(f"blocked_until={iso_b}")
+            print(f"  - {name:11s} {' | '.join(parts)}")
+
+
+def _print_budget_summary(res: Dict[str, Any]) -> None:
+    print(
+        f"session-bridge budget | checked={res['checked_at']} | low_threshold={res['low_threshold_pct']:.0f}%"
+    )
+    for name, info in res["agents"].items():
+        bar = quota.format_budget_bar(info.get("min_left_pct"))
+        pct_str = f"{info['min_left_pct']:5.1f}%" if info.get("min_left_pct") is not None else "   n/a"
+        inst = "installed" if info.get("installed") else "missing"
+        details: List[str] = [f"status={info['status']}", inst]
+        if info.get("window_left_pct") is not None:
+            details.append(f"5h={info['window_left_pct']:.0f}%")
+        if info.get("weekly_left_pct") is not None:
+            details.append(f"week={info['weekly_left_pct']:.0f}%")
+        if info.get("blocked_until"):
+            details.append(f"blocked_until={info['blocked_until']}")
+        elif info.get("resets_at"):
+            details.append(f"resets={info['resets_at']}")
+        print(f"  {name:11s} {bar} {pct_str} | {' | '.join(details)}")
+        if info.get("note"):
+            print(f"              note: {info['note']}")
+
+
+def _print_route_summary(res: Dict[str, Any]) -> None:
+    sel = res.get("selected") or "(none)"
+    print(f"session-bridge route | policy={res['policy']} | selected={sel}")
+    print(f"  reason: {res.get('reason', '')}")
+    if res.get("ranked"):
+        print(f"  ranked: {', '.join(res['ranked'])}")
+    if res.get("earliest_reset"):
+        print(f"  earliest_reset: {res['earliest_reset']}")
+    if res.get("skipped"):
+        skip_str = ", ".join(f"{k}={v}" for k, v in res["skipped"].items())
+        print(f"  skipped: {skip_str}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -266,9 +316,37 @@ def build_parser() -> argparse.ArgumentParser:
     p_st = sub.add_parser("status", help="Show active tasks, grouped unread messages, and live watchers.")
     p_st.add_argument("--json", action="store_true", help="Output JSON.")
 
-    p_wk = sub.add_parser("wake", help="Wake an Antigravity or Claude Code peer (auto, resume, spawn, or dispatch).")
-    p_wk.add_argument("--target", default="antigravity")
+    p_bg = sub.add_parser("budget", help="Show unified quota/cooldown telemetry across coding CLIs.")
+    p_bg.add_argument("--agent", nargs="*", help="Filter to specific agents (claude, antigravity, codex, gemini).")
+    p_bg.add_argument("--home", type=Path, default=None, help="Override home directory.")
+    p_bg.add_argument("--no-live-cli", action="store_true", help="Skip live CLI probes (e.g. agy usage --json).")
+    p_bg.add_argument("--json", action="store_true", help="Output JSON.")
+
+    p_rl = sub.add_parser("report-limit", help="Record or clear a rate-limit cooldown for an agent.")
+    p_rl.add_argument("agent", choices=list(quota.SUPPORTED_AGENTS))
+    p_rl.add_argument("--reset-in", type=float, default=None, help="Seconds until limit resets.")
+    p_rl.add_argument("--resets-at", default=None, help="ISO-8601 or UTC epoch reset timestamp.")
+    p_rl.add_argument("--window-left", type=float, default=None, help="Remaining 5h/daily window percent (0-100).")
+    p_rl.add_argument("--weekly-left", type=float, default=None, help="Remaining weekly window percent (0-100).")
+    p_rl.add_argument("--note", default="", help="Optional context note.")
+    p_rl.add_argument("--clear", action="store_true", help="Clear stored quota/cooldown row for this agent.")
+    p_rl.add_argument("--json", action="store_true", help="Output JSON.")
+
+    p_rt = sub.add_parser("route", help="Rank eligible coding CLIs using quota-aware routing policies.")
+    p_rt.add_argument("--policy", default="most_headroom", choices=list(quota.VALID_ROUTING_POLICIES))
+    p_rt.add_argument("--exclude", nargs="*", default=[], help="Agents to exclude from ranking.")
+    p_rt.add_argument("--priority", default="", help="Comma-separated agent priority override.")
+    p_rt.add_argument("--min-headroom", type=float, default=None, help="Minimum preferred remaining percent.")
+    p_rt.add_argument("--home", type=Path, default=None, help="Override home directory.")
+    p_rt.add_argument("--no-live-cli", action="store_true", help="Skip live CLI probes.")
+    p_rt.add_argument("--json", action="store_true", help="Output JSON.")
+
+    p_wk = sub.add_parser("wake", help="Wake a peer (claude, antigravity, codex, gemini, or auto) with optional failover.")
+    p_wk.add_argument("--target", default="antigravity", help="Target role/session ID or 'auto' for quota-aware routing.")
     p_wk.add_argument("--mode", default="auto", choices=list(wake.VALID_WAKE_MODES))
+    p_wk.add_argument("--policy", default="most_headroom", choices=list(quota.VALID_ROUTING_POLICIES))
+    p_wk.add_argument("--failover", action="store_true", help="Fail over to the next eligible CLI if rate-limited.")
+    p_wk.add_argument("--exclude", nargs="*", default=[], help="Agents to exclude when routing/failing over.")
     p_wk.add_argument("--reply-to", default="")
     p_wk.add_argument("--prompt", default="")
     p_wk.add_argument("--blind", action="store_true", help="Do not read prior conclusions from target session.")
@@ -477,6 +555,41 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(json.dumps(st, indent=2))
         else:
             _print_status_summary(st)
+    elif ns.cmd == "budget":
+        res = quota.get_agent_budgets(
+            agents=ns.agent or None,
+            home=ns.home,
+            include_live_cli=not ns.no_live_cli,
+        )
+        if ns.json:
+            print(json.dumps(res, indent=2))
+        else:
+            _print_budget_summary(res)
+    elif ns.cmd == "report-limit":
+        res = quota.report_agent_limit(
+            ns.agent,
+            reset_in_seconds=ns.reset_in,
+            resets_at=ns.resets_at,
+            window_left_pct=ns.window_left,
+            weekly_left_pct=ns.weekly_left,
+            note=ns.note,
+            clear=ns.clear,
+        )
+        print(json.dumps(res, indent=2))
+    elif ns.cmd == "route":
+        prio_list = [p.strip() for p in ns.priority.split(",") if p.strip()] if ns.priority else None
+        res = quota.select_best_agent(
+            policy=ns.policy,
+            exclude=ns.exclude,
+            priority_order=prio_list,
+            min_headroom_pct=ns.min_headroom,
+            home=ns.home,
+            include_live_cli=not ns.no_live_cli,
+        )
+        if ns.json:
+            print(json.dumps(res, indent=2))
+        else:
+            _print_route_summary(res)
     elif ns.cmd == "wake":
         res = wake.wake_peer(
             target=ns.target,
@@ -491,6 +604,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             timeout_seconds=ns.timeout,
             dry_run=ns.dry_run,
             background=ns.background,
+            routing_policy=ns.policy,
+            failover=ns.failover,
+            exclude=ns.exclude,
         )
         print(json.dumps(res, indent=2))
     elif ns.cmd == "agy-dispatcher":

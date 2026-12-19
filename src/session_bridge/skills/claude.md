@@ -52,8 +52,11 @@ session-bridge wait-inbox --target claude --session <your-session-id> --standby
    - `update_task_status` / `update_ball_with`: atomically update the linked ledger row
 3. Report the returned `delivery` status honestly to the user (or use `bridge_wake_peer` if immediate execution is needed).
 
-## 4. External A2A Agents & CLI Fallback
+## 4. Quota Routing, Failover & External A2A Agents
 
-You can also discover and delegate to external Agent2Agent (A2A) servers via `a2a_discover(url=...)`, `a2a_send_task(url=..., text=..., auth_env_var=...)`, and `a2a_get_task(url=..., task_id=..., auth_env_var=...)`, mirroring remote progress into `LEDGER.md` without storing bearer tokens in transcripts.
+- Before delegating heavy work, check remaining capacity via `bridge_get_budgets()` or pick a peer with `bridge_route_task(policy="most_headroom"|"burn_expiring"|"priority")`.
+- If you hit a rate limit, call `bridge_report_limit(agent="claude", error_text=...)` so peers route around you immediately.
+- `bridge_wake_peer` supports `claude`, `antigravity`, `codex`, `gemini`, and `target="auto"` (with `failover=true` to hand off cleanly when a peer hits a limit).
+- You can also discover and delegate to external Agent2Agent (A2A) servers via `a2a_discover(url=...)`, `a2a_send_task(url=..., text=..., auth_env_var=...)`, and `a2a_get_task(url=..., task_id=..., auth_env_var=...)`, mirroring remote progress into `LEDGER.md` without storing bearer tokens in transcripts.
 
-CLI fallback: `session-bridge <inbox|send|wait-inbox|wake|a2a-card|a2a-send|a2a-get|ledger-list|ledger-upsert|list-agy|read-agy|list-codex|read-codex|list-gemini|read-gemini> ...`
+CLI fallback: `session-bridge <budget|route|report-limit|inbox|send|wait-inbox|wake|a2a-card|a2a-send|a2a-get|ledger-list|ledger-upsert|list-agy|read-agy|list-codex|read-codex|list-gemini|read-gemini> ...`

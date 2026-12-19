@@ -428,3 +428,27 @@ def search_gemini_sessions(
                 break
 
     return {"query": q, "hits": hits}
+
+
+def resolve_gemini_target(
+    session_ref: str,
+    *,
+    home: Optional[Path] = None,
+) -> Optional[Dict[str, Any]]:
+    """Resolve a Gemini CLI session ID or >=6-char prefix to session metadata."""
+    needle = (session_ref or "").strip().lower()
+    if len(needle) < 6:
+        return None
+    sessions = list_gemini_sessions(limit=200, home=home).get("sessions") or []
+    exact = None
+    prefix_match = None
+    for s in sessions:
+        sid = str(s.get("session_id") or "").lower()
+        if not sid:
+            continue
+        if sid == needle:
+            exact = s
+            break
+        if prefix_match is None and sid.startswith(needle):
+            prefix_match = s
+    return exact or prefix_match

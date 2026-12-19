@@ -84,7 +84,32 @@ Antigravity Desktop App conversations (`~/.gemini/antigravity`) and CLI conversa
 - **Context-bridged headless wake (Antigravity):** `session-bridge wake --target <id> --mode spawn` (supports `--blind` for blind analysis) runs a fresh headless `agy --print` responder without `--conversation`, reads the waiting inbox message, pulls handoff context (unless `--blind`), replies to the sender, and leaves a summary note for the original thread.
 - **Symmetric Claude Code wake:** `session-bridge wake --target claude:<id> --mode auto` resumes idle/closed sessions (`claude --resume`), or runs a fresh headless `claude --print` responder when `blind=true` or when the target Claude session is `busy`.
 
-## MCP Tools (21 total)
+- **Symmetric 4-CLI wake & quota-aware routing:** `bridge_wake_peer` (`session-bridge wake`) wakes **Claude Code**, **Antigravity**, **Codex CLI**, and **Gemini CLI**, tracks live rate-limit/usage budgets, supports `target="auto"` (`most_headroom`, `burn_expiring`, `priority`), and fails over automatically when a peer hits a limit.
+
+### Quota Telemetry, Auto-Routing & Rate-Limit Failover
+
+Inspect remaining subscription windows and active cooldowns across all 4 CLIs:
+
+- **Codex CLI:** reads `rate_limits` (`primary` 5-hour & `secondary` weekly) from recent `~/.codex/sessions/*.jsonl` files.
+- **Antigravity:** runs `agy usage --json` (5-hour & weekly remaining % + reset times; gracefully reports `unknown` when signed out).
+- **Claude Code:** detects active rate-limit / reset messages in recent `~/.claude/projects/.../*.jsonl` files (clearing when a later assistant turn succeeds) plus any reported cooldowns in `bridge.db`.
+- **Gemini CLI:** detects quota / `RESOURCE_EXHAUSTED` messages, and estimates 24-hour remaining requests when `SESSION_BRIDGE_GEMINI_DAILY_REQUESTS` is set.
+
+```bash
+session-bridge budget
+session-bridge route --policy burn_expiring
+session-bridge wake --target auto --policy burn_expiring --prompt "Review PR #42"
+session-bridge wake --target claude --failover --policy most_headroom --prompt "Run tests"
+session-bridge report-limit claude --reset-in 1800 --note "5h window hit"
+session-bridge report-limit claude --clear
+```
+
+Routing policies:
+- **`most_headroom`** (default): picks the eligible installed peer with the highest remaining percentage (falling back to `unknown` peers in priority order, then `low` peers).
+- **`burn_expiring`**: prefers eligible peers with remaining quota whose reset window is coming up soonest so unused subscription capacity doesn't go to waste.
+- **`priority`**: picks in `SESSION_BRIDGE_AGENT_PRIORITY` order (default `claude,codex,antigravity,gemini`), spilling over when a peer is `low` or `rate_limited`.
+
+## MCP Tools (24 total)
 
 | Category | Tools |
 | :--- | :--- |
@@ -94,6 +119,7 @@ Antigravity Desktop App conversations (`~/.gemini/antigravity`) and CLI conversa
 | **Gemini CLI** | `list_gemini_sessions`, `read_gemini_session`, `search_gemini_sessions` |
 | **Task Ledger** | `ledger_upsert_task`, `ledger_list_tasks` |
 | **Mailbox & Wake** | `bridge_send_message`, `bridge_check_inbox`, `bridge_ack_messages`, `bridge_wake_peer` |
+| **Quota & Routing** | `bridge_get_budgets`, `bridge_report_limit`, `bridge_route_task` |
 | **Outbound A2A** | `a2a_discover`, `a2a_send_task`, `a2a_get_task` |
 
 ## CLI Quick Reference
@@ -114,6 +140,10 @@ session-bridge send --to claude --from antigravity:abc12345 --workspace /path/to
 session-bridge send --reply-to 1 --from claude:def67890 --body "LGTM, approved!"
 session-bridge wake --target antigravity --mode auto --reply-to claude
 session-bridge wake --target claude:def67890 --mode auto --reply-to antigravity
+session-bridge wake --target auto --policy burn_expiring --prompt "Check failing tests"
+session-bridge budget
+session-bridge route --policy most_headroom
+session-bridge report-limit claude --reset-in 1800
 session-bridge agy-dispatcher --timeout 14400
 session-bridge inbox --target claude --workspace /path/to/repo
 session-bridge ack 1 2 --by claude:def67890

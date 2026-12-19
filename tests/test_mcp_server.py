@@ -78,12 +78,15 @@ def test_mcp_initialize_list_and_tools_newline(tmp_home) -> None:
     assert len(resps) == 6
     assert resps[0]["result"]["serverInfo"]["name"] == "session-bridge"
     tool_names = {t["name"] for t in resps[2]["result"]["tools"]}
-    assert len(tool_names) == 21
+    assert len(tool_names) == 24
     assert {
         "list_codex_sessions",
         "read_gemini_session",
         "bridge_send_message",
         "bridge_wake_peer",
+        "bridge_get_budgets",
+        "bridge_report_limit",
+        "bridge_route_task",
         "a2a_discover",
         "a2a_send_task",
         "a2a_get_task",
@@ -288,3 +291,71 @@ def test_mcp_bridge_send_message_reply_to_id(tmp_home) -> None:
     assert reply["subject"] == "Re: Thread root"
     assert reply["reply_to_id"] == 1
     assert reply["workspace"] == json.loads(resps[0]["result"]["content"][0]["text"])["workspace"]
+
+
+def test_mcp_quota_routing_and_auto_wake_stdio(tmp_home, monkeypatch) -> None:
+    from session_bridge import quota
+
+    monkeypatch.setattr(quota, "resolve_agent_binary", lambda agent, override=None: f"{agent}-fake")
+    resps = _run_stdio(
+        [
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "bridge_report_limit",
+                    "arguments": {"agent": "codex", "window_left_pct": 92.0, "note": "plenty of room"},
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "bridge_get_budgets",
+                    "arguments": {"include_live_cli": False},
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "bridge_route_task",
+                    "arguments": {"policy": "most_headroom", "include_live_cli": False},
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "bridge_wake_peer",
+                    "arguments": {
+                        "target": "auto",
+                        "routing_policy": "most_headroom",
+                        "dry_run": True,
+                        "prompt": "Check PR",
+                    },
+                },
+            },
+        ],
+        home=tmp_home["home"],
+        data_dir=tmp_home["data_dir"],
+    )
+    assert all(not r["result"]["isError"] for r in resps)
+    rep = json.loads(resps[0]["result"]["content"][0]["text"])
+    assert rep["agent"] == "codex"
+    assert rep["status"] == "available"
+
+    budgets = json.loads(resps[1]["result"]["content"][0]["text"])
+    assert budgets["agents"]["codex"]["min_left_pct"] == 92.0
+
+    route = json.loads(resps[2]["result"]["content"][0]["text"])
+    assert route["selected"] == "codex"
+
+    woken = json.loads(resps[3]["result"]["content"][0]["text"])
+    assert woken["status"] == "dry_run"
+    assert woken["target_peer"] == "codex"
+    assert woken["routing"]["selected"] == "codex"
